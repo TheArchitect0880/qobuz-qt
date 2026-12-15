@@ -5,9 +5,16 @@
 #include <QJsonObject>
 #include <QJsonArray>
 
-/// Local playback queue.  Holds the ordered list of tracks for the current
-/// context (album / playlist / search result / favourites) plus a separate
-/// "play-next" prepend queue that mirrors the spotify-qt pattern.
+/// One occurrence in the playback queue. The uid is stable for the lifetime
+/// of the entry, so duplicate track IDs and UI actions remain unambiguous.
+struct QueueEntry {
+    quint64 uid = 0;
+    QJsonObject track;
+    bool playNext = false;
+};
+
+/// Local playback queue. Holds an ordered context (history, current, upcoming)
+/// plus explicit "play next" entries inserted at the front of the upcoming list.
 class PlayQueue : public QObject
 {
     Q_OBJECT
@@ -17,23 +24,20 @@ public:
 
     // ---- Loading a new context ----
 
-    /// Replace the queue with all tracks from an album/playlist JSON context.
-    /// @param startIndex  Original index of the track to start at. If it points
-    ///                    to a non-streamable track, the first streamable track
-    ///                    at or after that index is used.
-    void setContext(const QJsonArray &tracks, int startIndex = 0);
+    /// Replace the queue with all streamable tracks from a context.
+    /// Returns the uid of the selected starting entry (0 if none).
+    quint64 setContext(const QJsonArray &tracks, int startIndex = 0);
 
-    // ---- Re-order after a sort (keeps m_playNext, updates m_index) ----
-
+    /// Reorder the context while keeping the current entry selected.
     void reorderContext(const QJsonArray &tracks, qint64 currentId);
 
     // ---- Clear / remove upcoming ----
 
-    /// Remove all "up next" entries (playNext + remaining main queue after current).
+    /// Remove all upcoming entries.
     void clearUpcoming();
 
-    /// Remove one upcoming track by its index in upcomingTracks().
-    void removeUpcoming(int upcomingIndex);
+    /// Remove one upcoming entry by uid.
+    void removeUpcoming(quint64 entryUid);
 
     // ---- Shuffle ----
 
@@ -41,69 +45,87 @@ public:
 
     void setShuffle(bool enabled);
 
-    /// Shuffle the current queue once without changing the global shuffle flag.
+    /// Shuffle the upcoming queue once without changing the global flag.
     void shuffleNow();
 
-    // ---- Play-next prepend queue (like "Add to queue" ----
+    // ---- Queue additions ----
 
-    void addToQueue(const QJsonObject &track);
+    /// Append to the normal tail of the queue. Returns the new entry uid.
+    quint64 addToQueue(const QJsonObject &track);
 
-    void playNext(const QJsonObject &track);
+    /// Insert at the front of the upcoming queue. Returns the new entry uid.
+    quint64 playNext(const QJsonObject &track);
 
     // ---- Navigation ----
 
+    /// True only after a queue entry has been confirmed as playing.
     bool hasCurrent() const;
 
     QJsonObject current() const;
-
     qint64 currentId() const;
+    quint64 currentEntryUid() const;
 
-    /// Advance and return the track to play next.  Returns {} at end of queue.
+    /// The entry Play should start when nothing is currently playing:
+    /// the pending context start, or the current entry after Stop/EOF.
+    quint64 startEntryUid() const;
+
+    /// Advance synchronously. Prefer peekNextEntry()/commitEntry() in the
+    /// playback controller so failed starts do not consume entries.
     QJsonObject advance();
 
-    /// Step backwards in the main queue (play-next is not affected).
+    /// Step backwards synchronously. Prefer peekPreviousEntry()/commitEntry().
     QJsonObject stepBack();
 
     bool canGoNext() const;
-
     bool canGoPrev() const { return m_index > 0; }
 
-    // ---- Index lookup ----
+    /// Mark a queued entry as the actual current entry after backend confirmation.
+    bool commitEntry(quint64 entryUid);
 
-    /// Set the current position by track id (after user double-clicks a row).
+    /// Set the current position by track id (legacy convenience).
     void setCurrentById(qint64 id);
 
     // ---- Accessors for queue panel ----
 
+    QVector<QueueEntry> upcomingEntries() const;
     QVector<QJsonObject> upcomingTracks() const;
 
-    /// Peek at the very next track that would play, without advancing. Returns {} if none.
+    QueueEntry peekNextEntry() const;
+    QueueEntry peekEntryAfter(quint64 entryUid) const;
+    QueueEntry peekEntryBefore(quint64 entryUid) const;
+    QueueEntry peekPreviousEntry() const;
     QJsonObject peekNext() const;
 
-    int playNextCount()  const { return m_playNext.size(); }
-    int totalSize()      const { return m_playNext.size() + m_queue.size(); }
-    int currentIndex()   const { return m_index; }
+    bool hasEntry(quint64 entryUid) const;
+    QJsonObject trackForEntry(quint64 entryUid) const;
 
-    /// Skip to upcoming[upcomingIndex]: removes everything before it, pops and returns it.
-    QJsonObject skipToUpcoming(int upcomingIndex);
+    int playNextCount() const;
+    int totalSize() const { return m_queue.size(); }
+    int currentIndex() const { return m_index; }
+    quint64 contextGeneration() const { return m_contextGeneration; }
 
-    /// Replace the upcoming list with a new order (used after drag-reorder in UI).
-    void setUpcomingOrder(const QVector<QJsonObject> &newOrder);
+    /// Replace the upcoming order using stable entry uids.
+    void setUpcomingOrder(const QVector<quint64> &entryUids);
 
-    /// Append tracks to the main queue tail (autoplay/discovery).
+    /// Append tracks to the normal tail (autoplay/discovery).
     void appendToContext(const QJsonArray &tracks);
 
-    /// Move an upcoming item (by its index in upcomingTracks()) to the front of playNext.
-    void moveUpcomingToTop(int upcomingIndex);
+    /// Move an upcoming entry to the front and mark it as play-next.
+    void moveUpcomingToTop(quint64 entryUid);
 
 signals:
     void queueChanged();
 
 private:
-    QVector<QJsonObject> m_queue;    // main context (album / playlist)
-    QVector<QJsonObject> m_playNext; // prepended "play next" tracks
-    int  m_index   = 0;
-    bool m_shuffle = false;
+    QVector<QueueEntry> m_queue;
+    int  m_index      = -1; // confirmed current entry, -1 when not started
+    int  m_startIndex = 0;  // first pending context entry when m_index < 0
+    bool m_shuffle    = false;
+    quint64 m_nextUid = 1;
+    quint64 m_contextGeneration = 1;
 
-    void shuffleQueue(int keepAtFront);
+    int upcomingStart() const;
+    int indexOfEntry(quint64 entryUid) const;
+    QueueEntry makeEntry(const QJsonObject &track, bool playNext = false);
+    void shuffleUpcoming();
 };

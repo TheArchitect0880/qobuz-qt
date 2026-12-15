@@ -1,7 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use std::time::Duration;
 
+use aes::Aes128;
 use anyhow::{Context, Result};
+use ctr::cipher::{KeyIvInit, StreamCipher};
+use ctr::Ctr128BE;
 use id3::{frame::{Comment, Picture, PictureType}, TagLike, Version};
 use metaflac::block::PictureType as FlacPictureType;
 use serde::{Deserialize, Serialize};
@@ -351,6 +355,18 @@ pub async fn download_to_file<F>(url: &str, output: &Path, cancel: Option<&Arc<A
 where
     F: FnMut(u64, Option<u64>),
 {
+    let first = download_to_file_once(url, output, cancel, &mut on_progress).await;
+    if first.is_ok() {
+        return first;
+    }
+    eprintln!("[download] retrying direct download after error: {}", first.unwrap_err());
+    download_to_file_once(url, output, cancel, &mut on_progress).await
+}
+
+async fn download_to_file_once<F>(url: &str, output: &Path, cancel: Option<&Arc<AtomicBool>>, on_progress: &mut F) -> Result<()>
+where
+    F: FnMut(u64, Option<u64>),
+{
     let client = reqwest::Client::new();
     let mut response = client
         .get(url)
@@ -386,6 +402,84 @@ where
         downloaded += chunk.len() as u64;
         on_progress(downloaded, total);
     }
+    if let Some(expected) = total {
+        if downloaded != expected {
+            anyhow::bail!("unexpected EOF: downloaded {downloaded} of {expected} bytes");
+        }
+    }
+    file.flush().await?;
+    drop(file);
+
+    if fs::try_exists(output).await.unwrap_or(false) {
+        let _ = fs::remove_file(output).await;
+    }
+    fs::rename(&tmp_path, output).await?;
+    Ok(())
+}
+
+pub async fn download_qobuz_backup_to_file<F>(
+    file_url: &TrackFileUrlDto,
+    output: &Path,
+    cancel: Option<&Arc<AtomicBool>>,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    if file_url.n_segments.unwrap_or(0) == 0 {
+        if let Some(url) = file_url.url.as_deref().filter(|url| !url.trim().is_empty()) {
+            return download_to_file(url, output, cancel, on_progress).await;
+        }
+    }
+
+    let template = file_url
+        .url_template
+        .as_deref()
+        .filter(|url| !url.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("backup download URL missing"))?;
+    let n_segments = file_url
+        .n_segments
+        .filter(|n| *n > 0)
+        .ok_or_else(|| anyhow::anyhow!("backup download has no segments"))?;
+    let key = parse_qobuz_backup_key(file_url.key.as_deref());
+
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    let file_name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("download");
+    let tmp_path = output.with_file_name(format!("{}.part", file_name));
+    if fs::try_exists(&tmp_path).await.unwrap_or(false) {
+        let _ = fs::remove_file(&tmp_path).await;
+    }
+
+    let mut file = fs::File::create(&tmp_path).await?;
+    let mut downloaded = 0u64;
+
+    let init_url = template.replace("$SEGMENT$", "0");
+    let init = download_segment(&init_url, cancel).await?;
+    let init_data = extract_flac_header(&init).unwrap_or(init);
+    file.write_all(&init_data).await?;
+    downloaded += init_data.len() as u64;
+    on_progress(downloaded, None);
+
+    for segment in 1..=n_segments {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path).await;
+            anyhow::bail!(CANCELLED_ERROR);
+        }
+
+        let url = template.replace("$SEGMENT$", &segment.to_string());
+        let mut data = download_segment(&url, cancel).await?;
+        let frames = decrypt_and_extract_frames(&mut data, key.as_ref());
+        file.write_all(&frames).await?;
+        downloaded += frames.len() as u64;
+        on_progress(downloaded, None);
+    }
+
     file.flush().await?;
     drop(file);
 
@@ -403,6 +497,158 @@ pub async fn download_artwork(url: &str, folder: &Path) -> Result<Option<PathBuf
     }
     download_to_file(url, &output, None, |_, _| {}).await?;
     Ok(Some(output))
+}
+
+async fn download_segment(url: &str, cancel: Option<&Arc<AtomicBool>>) -> Result<Vec<u8>> {
+    let client = reqwest::Client::new();
+    let mut last_error = String::from("unknown segment download error");
+    for attempt in 0..3 {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            anyhow::bail!(CANCELLED_ERROR);
+        }
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+        }
+
+        match client.get(url).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    last_error = format!("HTTP {status}");
+                    continue;
+                }
+                let expected = resp.content_length();
+                match resp.bytes().await {
+                    Ok(bytes) => {
+                        if let Some(expected) = expected {
+                            if bytes.len() as u64 != expected {
+                                last_error = format!(
+                                    "unexpected EOF: downloaded {} of {expected} bytes",
+                                    bytes.len()
+                                );
+                                continue;
+                            }
+                        }
+                        return Ok(bytes.to_vec());
+                    }
+                    Err(err) => last_error = err.to_string(),
+                }
+            }
+            Err(err) => last_error = err.to_string(),
+        }
+    }
+    anyhow::bail!("backup segment download failed: {last_error}")
+}
+
+const QBZ1_UUID: [u8; 16] = [
+    0x3b, 0x42, 0x12, 0x92, 0x56, 0xf3, 0x5f, 0x75, 0x92, 0x36, 0x63, 0xb6, 0x9a, 0x1f, 0x52, 0xb2,
+];
+
+fn read_u32_be(data: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap())
+}
+
+fn read_u24_be(data: &[u8], offset: usize) -> u32 {
+    ((data[offset] as u32) << 16) | ((data[offset + 1] as u32) << 8) | (data[offset + 2] as u32)
+}
+
+fn parse_qobuz_backup_key(encryption_key: Option<&str>) -> Option<[u8; 16]> {
+    let bytes = hex::decode(encryption_key?).ok()?;
+    (bytes.len() == 16).then(|| bytes.try_into().unwrap())
+}
+
+fn extract_flac_header(data: &[u8]) -> Option<Vec<u8>> {
+    let blocks = find_dfla_blocks(data)?;
+    let mut out = Vec::with_capacity(4 + blocks.len());
+    out.extend_from_slice(b"fLaC");
+    out.extend_from_slice(blocks);
+    Some(out)
+}
+
+fn find_dfla_blocks(data: &[u8]) -> Option<&[u8]> {
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let size = read_u32_be(data, pos) as usize;
+        if size < 8 || pos + size > data.len() {
+            break;
+        }
+        let box_type = &data[pos + 4..pos + 8];
+        if box_type == b"dfLa" {
+            let body = &data[pos + 8..pos + size];
+            return (body.len() > 4).then_some(&body[4..]);
+        }
+
+        let inner = match box_type {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => Some(&data[pos + 8..pos + size]),
+            b"stsd" if pos + 16 <= pos + size => Some(&data[pos + 16..pos + size]),
+            b"fLaC" if pos + 36 <= pos + size => Some(&data[pos + 36..pos + size]),
+            _ => None,
+        };
+        if let Some(inner) = inner {
+            if let Some(result) = find_dfla_blocks(inner) {
+                return Some(result);
+            }
+        }
+        pos += size;
+    }
+    None
+}
+
+fn decrypt_and_extract_frames(data: &mut [u8], key: Option<&[u8; 16]>) -> Vec<u8> {
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let box_size = read_u32_be(data, pos) as usize;
+        if box_size < 8 || pos + box_size > data.len() {
+            break;
+        }
+
+        if data[pos + 4..pos + 8] == *b"uuid"
+            && box_size >= 36
+            && data[pos + 8..pos + 24] == QBZ1_UUID
+        {
+            let body = pos + 24;
+            if body + 12 > data.len() {
+                pos += box_size;
+                continue;
+            }
+
+            let raw_offset = read_u32_be(data, body + 4) as usize;
+            let num_samples = read_u24_be(data, body + 9) as usize;
+            if num_samples == 0 || num_samples > 10000 {
+                pos += box_size;
+                continue;
+            }
+            let sample_data_start = pos + raw_offset;
+            let table_start = body + 12;
+
+            let mut offset = sample_data_start;
+            for i in 0..num_samples {
+                let entry = table_start + i * 16;
+                if entry + 16 > data.len() || offset >= data.len() {
+                    break;
+                }
+                let size = read_u32_be(data, entry) as usize;
+                let encrypted = u16::from_be_bytes([data[entry + 6], data[entry + 7]]) != 0;
+                let end = offset + size;
+                if end > data.len() {
+                    break;
+                }
+                if encrypted {
+                    if let Some(key) = key {
+                        let mut iv = [0u8; 16];
+                        iv[..8].copy_from_slice(&data[entry + 8..entry + 16]);
+                        Ctr128BE::<Aes128>::new(key.into(), (&iv).into())
+                            .apply_keystream(&mut data[offset..end]);
+                    }
+                }
+                frames.extend_from_slice(&data[offset..end]);
+                offset = end;
+            }
+        }
+        pos += box_size;
+    }
+    frames
 }
 
 pub fn tag_audio_file(path: &Path, ext: &str, meta: &TagMetadata, cover_path: Option<&Path>) -> Result<()> {

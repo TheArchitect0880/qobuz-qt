@@ -25,7 +25,7 @@ public:
     void removeFavTrackId(qint64 id) { m_favTrackIds.remove(id); }
 
 signals:
-    void skipToTrackRequested(qint64 trackId);
+    void playEntryRequested(quint64 entryUid);
     void addToPlaylistRequested(qint64 trackId, qint64 playlistId);
     void favTrackRequested(qint64 trackId);
     void unfavTrackRequested(qint64 trackId);

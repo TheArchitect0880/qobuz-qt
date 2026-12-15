@@ -2,6 +2,7 @@
 
 #include "backend/qobuzbackend.hpp"
 #include "playqueue.hpp"
+#include "playbackcontroller.hpp"
 #include "view/maintoolbar.hpp"
 #include "view/maincontent.hpp"
 #include "view/transferspanel.hpp"
@@ -63,8 +64,9 @@ private slots:
     void showSettingsDialog();
 
 private:
-    QobuzBackend    *m_backend     = nullptr;
-    PlayQueue       *m_queue       = nullptr;
+    QobuzBackend       *m_backend     = nullptr;
+    PlayQueue          *m_queue       = nullptr;
+    PlaybackController *m_playbackController = nullptr;
     QVector<QPair<qint64, QString>> m_userPlaylists;
     QSet<qint64> m_userPlaylistIds;
     QSet<QString> m_favAlbumIds;

@@ -397,7 +397,8 @@ void ArtistView::onDeepShuffleTracks(const QJsonArray &tracks)
     m_queue->setContext(tracks, 0);
     m_queue->shuffleNow();
 
-    const QJsonObject first = m_queue->current();
+    const quint64 startUid = m_queue->startEntryUid();
+    const QJsonObject first = m_queue->trackForEntry(startUid);
     const qint64 id = static_cast<qint64>(first["id"].toDouble());
     if (id > 0)
         emit playTrackRequested(id);

@@ -95,7 +95,7 @@ void QobuzBackend::mostPopularSearch(const QString &query, quint32 limit)
     qobuz_backend_most_popular_search(m_backend, query.toUtf8().constData(), limit);
 }
 
-void QobuzBackend::getDynamicSuggestions(const QJsonArray &listenedTrackIds, const QJsonArray &tracksToAnalyze, quint32 limit)
+void QobuzBackend::getDynamicSuggestions(const QJsonArray &listenedTrackIds, const QJsonArray &tracksToAnalyze, quint32 limit, quint64 requestId)
 {
     const QByteArray listened = QJsonDocument(listenedTrackIds).toJson(QJsonDocument::Compact);
     const QByteArray analyze = QJsonDocument(tracksToAnalyze).toJson(QJsonDocument::Compact);
@@ -103,7 +103,8 @@ void QobuzBackend::getDynamicSuggestions(const QJsonArray &listenedTrackIds, con
         m_backend,
         listened.constData(),
         analyze.constData(),
-        limit);
+        limit,
+        requestId);
 }
 
 void QobuzBackend::getAlbum(const QString &albumId)
@@ -203,9 +204,14 @@ void QobuzBackend::setGapless(bool enabled)
     qobuz_backend_set_gapless(m_backend, enabled);
 }
 
-void QobuzBackend::prefetchTrack(qint64 trackId, int formatId)
+void QobuzBackend::prefetchTrack(qint64 trackId, int formatId, quint64 requestId)
 {
-    qobuz_backend_prefetch_track(m_backend, trackId, formatId);
+    qobuz_backend_prefetch_track(m_backend, trackId, formatId, requestId);
+}
+
+void QobuzBackend::cancelPrefetch()
+{
+    qobuz_backend_cancel_prefetch(m_backend);
 }
 
 // ---- playlist management ----
@@ -302,9 +308,14 @@ void QobuzBackend::cancelAllDownloads()
 
 // ---- playback ----
 
-void QobuzBackend::playTrack(qint64 trackId, int formatId)
+void QobuzBackend::playTrack(qint64 trackId, int formatId, quint64 requestId)
 {
-    qobuz_backend_play_track(m_backend, trackId, formatId);
+    qobuz_backend_play_track(m_backend, trackId, formatId, requestId);
+}
+
+void QobuzBackend::cancelPlaybackRequest(quint64 requestId)
+{
+    qobuz_backend_cancel_playback_request(m_backend, requestId);
 }
 
 void QobuzBackend::pause()
@@ -342,12 +353,6 @@ int     QobuzBackend::state()    const { return qobuz_backend_get_state(m_backen
 void QobuzBackend::onPositionTick()
 {
     emit positionChanged(position(), duration());
-
-    if (qobuz_backend_take_track_finished(m_backend))
-        emit trackFinished();
-        
-    if (qobuz_backend_take_track_transitioned(m_backend))
-        emit trackTransitioned();
 }
 
 void QobuzBackend::onEvent(int eventType, const QString &json)
@@ -449,6 +454,31 @@ void QobuzBackend::onEvent(int eventType, const QString &json)
         break;
     case EV_STATE_CHANGED:
         emit stateChanged(obj["state"].toString());
+        break;
+    case EV_PLAYBACK_STARTED:
+        emit playbackStarted(
+            static_cast<quint64>(obj["request_id"].toDouble()),
+            static_cast<qint64>(obj["track_id"].toDouble()));
+        break;
+    case EV_PLAYBACK_FINISHED: {
+        const QString reason = obj["reason"].toString();
+        const QString error = obj["error"].toString();
+        emit playbackFinished(
+            static_cast<quint64>(obj["request_id"].toDouble()),
+            static_cast<qint64>(obj["track_id"].toDouble()),
+            reason,
+            error);
+        if (reason == QStringLiteral("eof"))
+            emit trackFinished();
+        break;
+    }
+    case EV_PREFETCH_READY:
+        emit prefetchReady(static_cast<quint64>(obj["request_id"].toDouble()));
+        break;
+    case EV_PREFETCH_FAILED:
+        emit prefetchFailed(
+            static_cast<quint64>(obj["request_id"].toDouble()),
+            obj["error"].toString());
         break;
     case EV_PLAYLIST_CREATED:
         emit playlistCreated(obj);

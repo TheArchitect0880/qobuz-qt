@@ -6,9 +6,11 @@ target_sources(qobuz-qt PRIVATE
     mainwindow.hpp
     mainwindow.cpp
 
-    # Queue
+    # Queue / playback
     playqueue.hpp
     playqueue.cpp
+    playbackcontroller.hpp
+    playbackcontroller.cpp
 
     # Backend (Qt wrapper around Rust FFI)
     backend/qobuzbackend.hpp

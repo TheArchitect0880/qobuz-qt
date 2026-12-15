@@ -31,7 +31,7 @@ public:
     // --- catalog ---
     void search(const QString &query, quint32 offset = 0, quint32 limit = 20);
     void mostPopularSearch(const QString &query, quint32 limit = 8);
-    void getDynamicSuggestions(const QJsonArray &listenedTrackIds, const QJsonArray &tracksToAnalyze, quint32 limit = 50);
+    void getDynamicSuggestions(const QJsonArray &listenedTrackIds, const QJsonArray &tracksToAnalyze, quint32 limit, quint64 requestId);
     void getAlbum(const QString &albumId);
     void getArtist(qint64 artistId);
     void getArtistReleases(qint64 artistId, const QString &releaseType, quint32 limit = 50, quint32 offset = 0);
@@ -53,7 +53,8 @@ public:
     // --- playback options ---
     void setReplayGain(bool enabled);
     void setGapless(bool enabled);
-    void prefetchTrack(qint64 trackId, int formatId = 6);
+    void prefetchTrack(qint64 trackId, int formatId, quint64 requestId);
+    void cancelPrefetch();
 
     // --- playlist management ---
     void createPlaylist(const QString &name);
@@ -79,7 +80,8 @@ public:
     void cancelAllDownloads();
 
     // --- playback ---
-    void playTrack(qint64 trackId, int formatId = 6);
+    void playTrack(qint64 trackId, int formatId, quint64 requestId);
+    void cancelPlaybackRequest(quint64 requestId);
     void pause();
     void resume();
     void stop();
@@ -131,6 +133,10 @@ signals:
     void positionChanged(quint64 position, quint64 duration);
     void trackFinished();
     void trackTransitioned();
+    void playbackStarted(quint64 requestId, qint64 trackId);
+    void playbackFinished(quint64 requestId, qint64 trackId, const QString &reason, const QString &error);
+    void prefetchReady(quint64 requestId);
+    void prefetchFailed(quint64 requestId, const QString &error);
 
     // errors
     void error(const QString &message);

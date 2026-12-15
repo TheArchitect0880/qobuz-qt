@@ -37,16 +37,17 @@ MainWindow::MainWindow(QobuzBackend *backend, QWidget *parent)
 
     // ---- Queue (owned here, shared with toolbar and track list) ----
     m_queue = new PlayQueue(this);
+    m_playbackController = new PlaybackController(m_backend, m_queue, this);
+    connect(m_playbackController, &PlaybackController::errorOccurred,
+            this, [this](const QString &message) {
+        statusBar()->showMessage(message, 6000);
+    });
 
-    // Scrobbler must connect to trackTransitioned BEFORE MainToolBar does.
-    // MainToolBar::onTrackTransitioned calls manuallyEmitTrackChanged, which fires
-    // trackChanged → scrobbler::onTrackStarted, resetting scrobbler state.
-    // If scrobbler::onTrackFinished connects after the toolbar, it fires after the
-    // reset and sees accumulatedSecs=0, silently dropping the gapless scrobble.
+    // Scrobbler listens to backend playback lifecycle signals.
     setupScrobbler();
 
     // ---- Toolbar ----
-    m_toolBar = new MainToolBar(m_backend, m_queue, this);
+    m_toolBar = new MainToolBar(m_backend, m_queue, m_playbackController, this);
     addToolBar(Qt::TopToolBarArea, m_toolBar);
 
     // ---- Central content ----
@@ -78,11 +79,7 @@ MainWindow::MainWindow(QobuzBackend *backend, QWidget *parent)
     connect(playPauseShortcut, &QShortcut::activated, this, [this] {
         if (qobject_cast<QLineEdit *>(QApplication::focusWidget()))
             return;
-        const int state = m_backend->state();
-        if (state == 1)
-            m_backend->pause();
-        else
-            m_backend->resume();
+        m_playbackController->togglePlayPause();
     });
 
     // Apply playback options from saved settings
@@ -184,10 +181,6 @@ void MainWindow::setupScrobbler()
             m_scrobbler, &LastFmScrobbler::onPositionChanged);
     connect(m_backend, &QobuzBackend::trackFinished,
             m_scrobbler, &LastFmScrobbler::onTrackFinished);
-
-    // Scrobble the finished track during a gapless transition
-    connect(m_backend, &QobuzBackend::trackTransitioned,
-            m_scrobbler, &LastFmScrobbler::onTrackFinished);
 }
 
 void MainWindow::setupGapless()
@@ -200,27 +193,22 @@ void MainWindow::setupMpris()
 {
 #ifdef USE_DBUS
     m_mpris = new Mpris(this);
-    connect(m_mpris->player(), &MprisPlayerAdaptor::playRequested, m_backend, [this] {
-        if (m_backend->state() == 2) m_backend->resume();
+    connect(m_mpris->player(), &MprisPlayerAdaptor::playRequested, this, [this] {
+        const int state = m_backend->state();
+        if (state == 2)
+            m_backend->resume();
+        else if (state == 0)
+            m_playbackController->togglePlayPause();
     });
     connect(m_mpris->player(), &MprisPlayerAdaptor::pauseRequested, m_backend, &QobuzBackend::pause);
-    connect(m_mpris->player(), &MprisPlayerAdaptor::playPauseRequested, m_backend, [this] {
-        if (m_backend->state() == 1)
-            m_backend->pause();
-        else
-            m_backend->resume();
-    });
-    connect(m_mpris->player(), &MprisPlayerAdaptor::stopRequested, m_backend, &QobuzBackend::stop);
-    connect(m_mpris->player(), &MprisPlayerAdaptor::nextRequested, this, [this] {
-        if (!m_queue->canGoNext()) return;
-        const qint64 id = static_cast<qint64>(m_queue->advance()["id"].toDouble());
-        if (id > 0) m_backend->playTrack(id, AppSettings::instance().preferredFormat());
-    });
-    connect(m_mpris->player(), &MprisPlayerAdaptor::previousRequested, this, [this] {
-        if (!m_queue->canGoPrev()) return;
-        const qint64 id = static_cast<qint64>(m_queue->stepBack()["id"].toDouble());
-        if (id > 0) m_backend->playTrack(id, AppSettings::instance().preferredFormat());
-    });
+    connect(m_mpris->player(), &MprisPlayerAdaptor::playPauseRequested,
+            m_playbackController, &PlaybackController::togglePlayPause);
+    connect(m_mpris->player(), &MprisPlayerAdaptor::stopRequested,
+            m_playbackController, &PlaybackController::stop);
+    connect(m_mpris->player(), &MprisPlayerAdaptor::nextRequested,
+            m_playbackController, &PlaybackController::playNext);
+    connect(m_mpris->player(), &MprisPlayerAdaptor::previousRequested,
+            m_playbackController, &PlaybackController::playPrevious);
     connect(m_mpris->player(), &MprisPlayerAdaptor::seekRequested, m_backend, [this](qlonglong offsetMicroseconds) {
         qint64 newPos = m_backend->position() + (offsetMicroseconds / 1000000LL);
         if (newPos < 0) newPos = 0;
@@ -491,8 +479,8 @@ void MainWindow::connectContentSignals()
     });
 
     // ---- Queue panel ----
-    connect(m_queuePanel, &QueuePanel::skipToTrackRequested,
-            this, &MainWindow::onPlayTrackRequested);
+    connect(m_queuePanel, &QueuePanel::playEntryRequested,
+            m_playbackController, &PlaybackController::playEntry);
     connect(m_queuePanel, &QueuePanel::addToPlaylistRequested,
             this, [this](qint64 trackId, qint64 playlistId) {
         m_backend->addTrackToPlaylist(playlistId, trackId);
@@ -685,6 +673,7 @@ void MainWindow::showSettingsDialog()
 {
     SettingsDialog dlg(this);
     dlg.exec();
+    m_playbackController->reloadPlaybackOptions();
 }
 
 void MainWindow::onLoginSuccess(const QString &token, const QString &refreshToken, qint64 expiresAt, const QJsonObject &user)
@@ -880,7 +869,22 @@ void MainWindow::onPlaylistLoaded(const QJsonObject &playlist)
 
 void MainWindow::onPlayTrackRequested(qint64 trackId)
 {
-    m_backend->playTrack(trackId, AppSettings::instance().preferredFormat());
+    const quint64 startUid = m_queue->startEntryUid();
+    if (startUid > 0) {
+        const QJsonObject entry = m_queue->trackForEntry(startUid);
+        if (static_cast<qint64>(entry["id"].toDouble()) == trackId) {
+            m_playbackController->playEntry(startUid);
+            return;
+        }
+    }
+    // Fallback for legacy callers that did not set a context: if the requested
+    // track is already queued, play that occurrence.
+    for (const QueueEntry &entry : m_queue->upcomingEntries()) {
+        if (static_cast<qint64>(entry.track["id"].toDouble()) == trackId) {
+            m_playbackController->playEntry(entry.uid);
+            return;
+        }
+    }
 }
 
 void MainWindow::onSearchAlbumSelected(const QString &albumId)
