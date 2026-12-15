@@ -189,7 +189,11 @@ fn fetch_segment(url: &str, cancel: &Arc<AtomicBool>) -> Option<Vec<u8>> {
                 }
             }
             Ok(r) => eprintln!("[seg] HTTP {} on attempt {}", r.status(), attempt),
-            Err(e) => eprintln!("[seg] fetch error on attempt {}: {}", attempt, e),
+            Err(e) => eprintln!(
+                "[seg] fetch error on attempt {}: {}",
+                attempt,
+                e.without_url()
+            ),
         }
     }
     None
@@ -350,10 +354,7 @@ pub fn start_prefetch(
         // NEW HACK: Prepend Segment 1 for unencrypted MP4 streams if seeking past segment 1
         if key.is_none() && start > 1 {
             let url1 = url_template.replace("$SEGMENT$", "1");
-            eprintln!(
-                "[seg] fetching INIT segment 1 for unencrypted MP4: {}",
-                url1
-            );
+            eprintln!("[seg] fetching INIT segment 1 for unencrypted MP4");
             if let Some(init_seg) = fetch_segment(&url1, &cancel_clone) {
                 buf_clone.append(&init_seg, &cancel_clone);
             }
@@ -370,7 +371,7 @@ pub fn start_prefetch(
                 break;
             }
             let url = url_template.replace("$SEGMENT$", &seg.to_string());
-            eprintln!("[seg] fetching segment {}: {}", seg, url);
+            eprintln!("[seg] fetching segment {}", seg);
             let mut data = match fetch_segment(&url, &cancel_clone) {
                 Some(d) => d,
                 None => {
@@ -410,10 +411,9 @@ pub fn play_track_inline(
     cmd_rx: &std::sync::mpsc::Receiver<PlayerCommand>,
 ) -> Result<PlaybackEnd> {
     eprintln!(
-        "[decoder] play_track_inline: n_segments={}, encrypted={}, url={}",
+        "[decoder] play_track_inline: n_segments={}, encrypted={}",
         info.n_segments,
-        info.encryption_key.is_some(),
-        info.url
+        info.encryption_key.is_some()
     );
 
     if info.n_segments > 0 {

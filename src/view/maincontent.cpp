@@ -85,7 +85,14 @@ MainContent::MainContent(QobuzBackend *backend, PlayQueue *queue, QWidget *paren
     connect(m_albumList,  &AlbumListView::albumSelected,   this, &MainContent::albumRequested);
     connect(m_artistList, &ArtistListView::artistSelected, this, &MainContent::artistRequested);
     connect(m_artistView, &ArtistView::albumSelected,      this, &MainContent::albumRequested);
+    connect(m_artistView, &ArtistView::artistRequested,    this, &MainContent::artistRequested);
     connect(m_artistView, &ArtistView::playTrackRequested, this, &MainContent::playTrackRequested);
+    connect(m_artistView, &ArtistView::favTrackRequested,  this, &MainContent::favTrackRequested);
+    connect(m_artistView, &ArtistView::albumFavoriteToggled, this, &MainContent::albumFavoriteToggled);
+    connect(m_artistView, &ArtistView::downloadAlbumRequested, this, &MainContent::downloadAlbumRequested);
+    connect(m_tracks, &List::Tracks::albumRequested,       this, &MainContent::albumRequested);
+    connect(m_tracks, &List::Tracks::artistRequested,      this, &MainContent::artistRequested);
+    connect(m_tracks, &List::Tracks::favTrackRequested,    this, &MainContent::favTrackRequested);
     connect(m_genreBrowser, &GenreBrowserView::albumSelected, this, &MainContent::albumRequested);
     connect(m_genreBrowser, &GenreBrowserView::artistSelected, this, &MainContent::artistRequested);
     connect(m_genreBrowser, &GenreBrowserView::playlistSelected, this, &MainContent::playlistRequested);
@@ -143,9 +150,14 @@ void MainContent::showArtist(const QJsonObject &artist)
     m_stack->setCurrentIndex(PageArtistDetail);
 }
 
-void MainContent::updateArtistReleases(const QString &releaseType, const QJsonArray &items, bool hasMore, int offset)
+void MainContent::updateArtistReleases(const QString &releaseType, const QJsonArray &items, bool hasMore, int offset, qint64 artistId)
 {
-    m_artistView->setReleases(releaseType, items, hasMore, offset);
+    m_artistView->setReleases(releaseType, items, hasMore, offset, artistId);
+}
+
+void MainContent::onArtistReleasesFailed(const QString &releaseType, qint64 artistId, int offset, const QString &error)
+{
+    m_artistView->setReleasesFailed(releaseType, artistId, offset, error);
 }
 
 void MainContent::setFavArtistIds(const QSet<qint64> &ids)
@@ -159,13 +171,14 @@ void MainContent::setFavAlbumIds(const QSet<QString> &ids)
     const QString shownAlbumId = m_header->albumId();
     if (!shownAlbumId.isEmpty())
         m_header->setAlbumFaved(m_favAlbumIds.contains(shownAlbumId));
+    m_artistView->setFavAlbumIds(m_favAlbumIds);
 }
 
-void MainContent::onDeepShuffleTracks(const QJsonArray &tracks)
+void MainContent::onDeepShuffleTracks(const QJsonArray &tracks, quint64 requestId)
 {
-    if (m_genreBrowser->tryHandleDeepShuffleTracks(tracks))
+    if (m_genreBrowser->tryHandleDeepShuffleTracks(tracks, requestId))
         return;
-    m_artistView->onDeepShuffleTracks(tracks);
+    m_artistView->onDeepShuffleTracks(tracks, requestId);
 }
 
 void MainContent::showGenreBrowser()

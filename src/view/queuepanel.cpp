@@ -8,6 +8,7 @@
 #include <QPainter>
 #include <QStyledItemDelegate>
 #include <QApplication>
+#include <QScrollBar>
 
 static constexpr int EntryUidRole      = Qt::UserRole + 1;
 static constexpr int IsPlayNextRole    = Qt::UserRole + 2;
@@ -137,6 +138,7 @@ QueuePanel::QueuePanel(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     m_countLabel = new QLabel(tr("Up next: 0 tracks"), container);
     m_clearBtn   = new QPushButton(tr("Clear"), container);
     m_clearBtn->setMaximumWidth(64);
+    m_clearBtn->setToolTip(tr("Remove all upcoming tracks"));
     headerRow->addWidget(m_countLabel, 1);
     headerRow->addWidget(m_clearBtn);
     layout->addLayout(headerRow);
@@ -166,11 +168,16 @@ void QueuePanel::refresh()
     if (m_refreshing) return;
     m_refreshing = true;
 
+    const quint64 selectedUid = m_list->currentItem()
+        ? m_list->currentItem()->data(EntryUidRole).toULongLong() : 0;
+    const int scrollValue = m_list->verticalScrollBar()->value();
+
     m_list->clear();
 
     const QVector<QueueEntry> upcoming = m_queue->upcomingEntries();
 
     m_clearBtn->setEnabled(!upcoming.isEmpty());
+    QListWidgetItem *selectedItem = nullptr;
 
     int totalDuration = 0;
     for (const QueueEntry &entry : upcoming) {
@@ -190,6 +197,8 @@ void QueuePanel::refresh()
         item->setData(ArtistRole, artist);
         item->setData(DurationRole, duration);
         item->setData(TrackJsonRole, QVariant::fromValue(t));
+        if (entry.uid == selectedUid)
+            selectedItem = item;
     }
 
     // Format header with track count and total duration
@@ -201,10 +210,15 @@ void QueuePanel::refresh()
         const QString durStr = h > 0
             ? QStringLiteral("%1h %2m").arg(h).arg(m)
             : QStringLiteral("%1 min").arg(m);
-        m_countLabel->setText(tr("Up next: %1 track(s)  ·  %2")
-            .arg(upcoming.size()).arg(durStr));
+        m_countLabel->setText(tr("Up next: %1 %2  ·  %3")
+            .arg(upcoming.size())
+            .arg(upcoming.size() == 1 ? tr("track") : tr("tracks"))
+            .arg(durStr));
     }
 
+    if (selectedItem)
+        m_list->setCurrentItem(selectedItem);
+    m_list->verticalScrollBar()->setValue(scrollValue);
     m_refreshing = false;
 }
 
@@ -290,7 +304,7 @@ void QueuePanel::onContextMenu(const QPoint &pos)
             QIcon(":/res/icons/view-media-album-cover.svg"),
             tr("Open album: %1").arg(QString(albumTitle).replace(QLatin1Char('&'), QStringLiteral("&&"))));
         connect(openAlbum, &QAction::triggered, this, [this, albumId] {
-            m_backend->getAlbum(albumId);
+            emit albumRequested(albumId);
         });
         auto *albumNext = menu.addAction(
             QIcon(":/res/icons/media-skip-forward.svg"), tr("Play album next"));
@@ -309,7 +323,7 @@ void QueuePanel::onContextMenu(const QPoint &pos)
             QIcon(":/res/icons/view-media-artist.svg"),
             tr("Open artist: %1").arg(QString(artistName).replace(QLatin1Char('&'), QStringLiteral("&&"))));
         connect(openArtist, &QAction::triggered, this, [this, artistId] {
-            m_backend->getArtist(artistId);
+            emit artistRequested(artistId);
         });
     }
 

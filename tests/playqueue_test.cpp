@@ -194,16 +194,57 @@ int main(int argc, char **argv)
         (void)first;
     }
 
-    // Starting a new context invalidates stale entry ids.
+    // Starting a new context invalidates stale context entries, but keeps
+    // explicitly queued tracks.
     {
         PlayQueue q;
         const quint64 old = q.setContext(tracks({1, 2}), 0);
+        check(q.commitEntry(old), "old context start commits");
+        const quint64 queued = q.addToQueue(track(9));
+        const quint64 next = q.playNext(track(8));
         const quint64 generation = q.contextGeneration();
-        const quint64 fresh = q.setContext(tracks({3, 4}), 0);
+        const quint64 fresh = q.setContext(tracks({3, 4}), 1);
         check(q.contextGeneration() != generation, "new context increments generation");
         check(!q.hasEntry(old), "old context entry id is invalid");
         check(!q.commitEntry(old), "stale entry cannot commit");
         check(q.hasEntry(fresh), "new context entry is valid");
+        check(q.hasEntry(queued), "explicit add-to-queue entry survives context change");
+        check(q.hasEntry(next), "explicit play-next entry survives context change");
+        check(q.commitEntry(fresh), "new context start commits");
+        check(equalIds(q.upcomingEntries(), {8, 9}),
+              "preserved play-next precedes preserved queued tail");
+    }
+
+    // Play now on a later upcoming row moves it to the front instead of
+    // dropping the earlier unplayed rows from Up next.
+    {
+        PlayQueue q;
+        const quint64 start = q.setContext(tracks({1, 2, 3, 4}), 0);
+        check(q.commitEntry(start), "play-now test start commits");
+        const QVector<QueueEntry> up = q.upcomingEntries();
+        const quint64 fourth = up.at(2).uid;
+        check(q.commitEntry(fourth), "play now on fourth row commits");
+        check(q.currentId() == 4, "selected later track becomes current");
+        check(equalIds(q.upcomingEntries(), {2, 3}),
+              "earlier unplayed rows stay in upcoming after play now");
+        check(q.peekPreviousEntry().track["id"].toInt() == 1,
+              "previous still points to the track before play now");
+    }
+
+    // Sign-out clearing empties the queue and invalidates queued entry ids.
+    {
+        PlayQueue q;
+        const quint64 start = q.setContext(tracks({1, 2}), 0);
+        check(q.commitEntry(start), "clear test start commits");
+        const quint64 queued = q.addToQueue(track(3));
+        const quint64 generation = q.contextGeneration();
+        q.clear();
+        check(q.contextGeneration() != generation, "clear increments generation");
+        check(q.totalSize() == 0, "clear removes all queue entries");
+        check(!q.hasCurrent(), "clear leaves no current track");
+        check(q.startEntryUid() == 0, "clear leaves nothing to play");
+        check(!q.hasEntry(queued), "clear invalidates queued entry ids");
+        check(q.upcomingEntries().isEmpty(), "clear leaves no upcoming tracks");
     }
 
     if (failures > 0) {

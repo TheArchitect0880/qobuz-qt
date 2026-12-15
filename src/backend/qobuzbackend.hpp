@@ -13,6 +13,18 @@
 /// All signals are emitted on the Qt main thread regardless of which thread
 /// the Rust callback fires on (marshalled via QMetaObject::invokeMethod with
 /// Qt::QueuedConnection).
+struct StoredAuthCredentials {
+    QString token;
+    QString refreshToken;
+    qint64 expiresAt = 0;
+};
+
+enum class StoredAuthLoadResult {
+    Found,
+    NotFound,
+    Error,
+};
+
 class QobuzBackend : public QObject
 {
     Q_OBJECT
@@ -25,19 +37,27 @@ public:
     void login(const QString &email, const QString &password);
     void setToken(const QString &token);
     void restoreSession(const QString &token, const QString &refreshToken, qint64 expiresAt);
+    void logout();
     void refreshAuth();
     void getUser();
 
+    // OS credential store (never plaintext QSettings)
+    StoredAuthLoadResult loadStoredAuth(StoredAuthCredentials &auth, QString *error = nullptr);
+    bool storeStoredAuth(const StoredAuthCredentials &auth, QString *error = nullptr);
+    bool deleteStoredAuth(QString *error = nullptr);
+
     // --- catalog ---
-    void search(const QString &query, quint32 offset = 0, quint32 limit = 20);
-    void mostPopularSearch(const QString &query, quint32 limit = 8);
+    void search(const QString &query, quint32 offset, quint32 limit, quint64 requestId);
+    void mostPopularSearch(const QString &query, quint32 limit, quint64 requestId);
     void getDynamicSuggestions(const QJsonArray &listenedTrackIds, const QJsonArray &tracksToAnalyze, quint32 limit, quint64 requestId);
-    void getAlbum(const QString &albumId);
+    quint64 getAlbum(const QString &albumId, bool background = false);
     void getArtist(qint64 artistId);
     void getArtistReleases(qint64 artistId, const QString &releaseType, quint32 limit = 50, quint32 offset = 0);
-    void getAlbumsTracks(const QStringList &albumIds);
+    quint64 getAlbumsTracks(const QStringList &albumIds);
     void getPlaylist(qint64 playlistId, quint32 offset = 0, quint32 limit = 500);
     void getPlaylistAll(qint64 playlistId);
+    /// Drop stale album/artist/playlist navigation responses after leaving a page.
+    void invalidatePendingNavigation();
     void getGenres();
     void getFeaturedAlbums(const QString &genreIds, const QString &kind, quint32 limit = 50, quint32 offset = 0);
     void getFeaturedPlaylists(const QString &genreIds, const QString &kind, quint32 limit = 25, quint32 offset = 0);
@@ -98,16 +118,21 @@ signals:
     // auth
     void loginSuccess(const QString &token, const QString &refreshToken, qint64 expiresAt, const QJsonObject &user);
     void authRefreshSuccess(const QString &token, const QString &refreshToken, qint64 expiresAt);
+    void authRefreshFailed(const QString &error);
+    void authExpired(const QString &reason);
     void loginError(const QString &error);
     void userLoaded(const QJsonObject &user);
 
     // catalog
     void searchResult(const QJsonObject &result);
     void mostPopularResult(const QJsonObject &result);
+    void searchFailed(quint64 requestId, const QString &kind, const QString &error);
     void albumLoaded(const QJsonObject &album);
+    void albumLookupLoaded(const QJsonObject &album);
     void artistLoaded(const QJsonObject &artist);
-    void artistReleasesLoaded(const QString &releaseType, const QJsonArray &items, bool hasMore, int offset);
-    void deepShuffleTracksLoaded(const QJsonArray &tracks);
+    void artistReleasesLoaded(const QString &releaseType, const QJsonArray &items, bool hasMore, int offset, qint64 artistId);
+    void artistReleasesFailed(const QString &releaseType, qint64 artistId, int offset, const QString &error);
+    void deepShuffleTracksLoaded(const QJsonArray &tracks, quint64 requestId);
     void dynamicSuggestionsLoaded(const QJsonObject &result);
     void genresLoaded(const QJsonObject &result);
     void featuredAlbumsLoaded(const QJsonObject &result);
@@ -158,6 +183,8 @@ public:
 private:
     QobuzBackendOpaque *m_backend = nullptr;
     QTimer *m_positionTimer = nullptr;
+    quint64 m_nextRequestId = 1;
+    quint64 m_latestNavRequest = 0;
 
     // Static trampoline called from Rust threads
     static void eventTrampoline(void *userdata, int eventType, const char *json);

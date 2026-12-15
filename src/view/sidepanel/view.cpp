@@ -9,6 +9,7 @@
 #include <QFont>
 #include <QJsonArray>
 #include <QMenu>
+#include <QLabel>
 
 static constexpr int IdRole   = Qt::UserRole + 1;
 static constexpr int TypeRole = Qt::UserRole + 2;
@@ -32,10 +33,17 @@ SearchTab::SearchTab(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     m_searchBox     = new QLineEdit(this);
     m_searchBox->setPlaceholderText(tr("Search Qobuz..."));
     m_searchBox->setClearButtonEnabled(true);
-    auto *searchBtn = new QPushButton(tr("Go"), this);
+    m_searchBtn = new QPushButton(tr("Search"), this);
     barLayout->addWidget(m_searchBox);
-    barLayout->addWidget(searchBtn);
+    barLayout->addWidget(m_searchBtn);
     layout->addLayout(barLayout);
+
+    m_statusLabel = new QLabel(this);
+    m_statusLabel->setAlignment(Qt::AlignCenter);
+    m_statusLabel->setWordWrap(true);
+    m_statusLabel->setStyleSheet(QStringLiteral("color: #aaa; padding: 4px;"));
+    m_statusLabel->hide();
+    layout->addWidget(m_statusLabel);
 
     // Result tabs
     m_resultTabs = new QTabWidget(this);
@@ -74,11 +82,12 @@ SearchTab::SearchTab(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     m_resultTabs->addTab(m_artistResults, tr("Artists"));
     layout->addWidget(m_resultTabs);
 
-    connect(searchBtn,   &QPushButton::clicked,  this, &SearchTab::onSearchSubmit);
+    connect(m_searchBtn, &QPushButton::clicked,  this, &SearchTab::onSearchSubmit);
     connect(m_searchBox, &QLineEdit::returnPressed, this, &SearchTab::onSearchSubmit);
 
     connect(m_backend, &QobuzBackend::searchResult, this, &SearchTab::onSearchResult);
     connect(m_backend, &QobuzBackend::mostPopularResult, this, &SearchTab::onMostPopularResult);
+    connect(m_backend, &QobuzBackend::searchFailed, this, &SearchTab::onSearchFailed);
 
     connect(m_topResults,   &QTreeWidget::itemDoubleClicked, this, &SearchTab::onItemDoubleClicked);
     connect(m_trackResults,  &QTreeWidget::itemDoubleClicked, this, &SearchTab::onItemDoubleClicked);
@@ -109,18 +118,81 @@ void SearchTab::setUserPlaylists(const QVector<QPair<qint64, QString>> &playlist
     m_userPlaylists = playlists;
 }
 
+void SearchTab::clearResults()
+{
+    ++m_searchRequestId;
+    m_pendingSearch = false;
+    m_pendingPopular = false;
+    m_searchError.clear();
+    m_searchBox->clear();
+    m_topResults->clear();
+    m_trackResults->clear();
+    m_albumResults->clear();
+    m_artistResults->clear();
+    m_statusLabel->hide();
+}
+
 void SearchTab::onSearchSubmit()
 {
     const QString q = m_searchBox->text().trimmed();
-    if (!q.isEmpty()) {
-        m_backend->mostPopularSearch(q, 8);
-        m_backend->search(q, 0, 20);
-        m_resultTabs->setCurrentIndex(0);
+    if (q.isEmpty())
+        return;
+    ++m_searchRequestId;
+    m_pendingSearch = true;
+    m_pendingPopular = true;
+    m_searchError.clear();
+    m_topResults->clear();
+    m_trackResults->clear();
+    m_albumResults->clear();
+    m_artistResults->clear();
+    m_resultTabs->setCurrentIndex(0);
+    updateSearchStatus();
+    m_backend->mostPopularSearch(q, 8, m_searchRequestId);
+    m_backend->search(q, 0, 20, m_searchRequestId);
+}
+
+void SearchTab::updateSearchStatus()
+{
+    if (m_pendingSearch || m_pendingPopular) {
+        m_statusLabel->setText(tr("Searching…"));
+        m_statusLabel->show();
+        return;
     }
+    if (!m_searchError.isEmpty()) {
+        m_statusLabel->setText(tr("Search failed: %1").arg(m_searchError));
+        m_statusLabel->show();
+        return;
+    }
+    if (m_topResults->topLevelItemCount() == 0
+        && m_trackResults->topLevelItemCount() == 0
+        && m_albumResults->topLevelItemCount() == 0
+        && m_artistResults->topLevelItemCount() == 0) {
+        m_statusLabel->setText(tr("No results"));
+        m_statusLabel->show();
+        return;
+    }
+    m_statusLabel->hide();
+}
+
+void SearchTab::onSearchFailed(quint64 requestId, const QString &kind, const QString &error)
+{
+    if (requestId == 0 || requestId != m_searchRequestId)
+        return;
+    if (kind == QStringLiteral("most_popular"))
+        m_pendingPopular = false;
+    else
+        m_pendingSearch = false;
+    if (kind == QStringLiteral("search"))
+        m_searchError = error;
+    updateSearchStatus();
 }
 
 void SearchTab::onMostPopularResult(const QJsonObject &result)
 {
+    const quint64 requestId = static_cast<quint64>(result["_request_id"].toDouble());
+    if (requestId == 0 || requestId != m_searchRequestId)
+        return;
+    m_pendingPopular = false;
     m_topResults->clear();
 
     QFont badgeFont;
@@ -173,10 +245,15 @@ void SearchTab::onMostPopularResult(const QJsonObject &result)
             item->setData(0, IdRole, static_cast<qint64>(content["id"].toDouble()));
         }
     }
+    updateSearchStatus();
 }
 
 void SearchTab::onSearchResult(const QJsonObject &result)
 {
+    const quint64 requestId = static_cast<quint64>(result["_request_id"].toDouble());
+    if (requestId == 0 || requestId != m_searchRequestId)
+        return;
+    m_pendingSearch = false;
     // Populate tracks
     m_trackResults->clear();
     const QJsonArray tracks = result["tracks"].toObject()["items"].toArray();
@@ -228,6 +305,7 @@ void SearchTab::onSearchResult(const QJsonObject &result)
         item->setData(0, IdRole,   static_cast<qint64>(ar["id"].toDouble()));
         item->setData(0, TypeRole, QStringLiteral("artist"));
     }
+    updateSearchStatus();
 }
 
 void SearchTab::onItemDoubleClicked(QTreeWidgetItem *item, int)
@@ -289,9 +367,13 @@ void SearchTab::showTrackContextMenu(QTreeWidget *tree, const QPoint &pos)
     auto *addQueue = menu.addAction(QIcon(":/res/icons/media-playlist-append.svg"), tr("Add to queue"));
     menu.addSeparator();
 
-    auto *favAction = menu.addAction(QIcon(":/res/icons/starred-symbolic.svg"), tr("Add to favorites"));
-    connect(favAction, &QAction::triggered, this, [this, trackId] {
-        m_backend->addFavTrack(trackId);
+    const bool isFav = m_favTrackIds.contains(trackId);
+    auto *favAction = menu.addAction(
+        QIcon(isFav ? QStringLiteral(":/res/icons/non-starred-symbolic.svg")
+                    : QStringLiteral(":/res/icons/starred-symbolic.svg")),
+        isFav ? tr("Remove from favorites") : tr("Add to favorites"));
+    connect(favAction, &QAction::triggered, this, [this, trackId, isFav] {
+        emit favTrackRequested(trackId, !isFav);
     });
 
     // Open album / artist
@@ -405,7 +487,7 @@ void SearchTab::showAlbumContextMenu(QTreeWidget *tree, const QPoint &pos)
         m_albumQueueHelper->request(albumId, AlbumQueueHelper::AddToQueue);
     });
     connect(addFav, &QAction::triggered, this, [this, albumId] {
-        m_backend->addFavAlbum(albumId);
+        emit favAlbumRequested(albumId);
     });
 
     menu.exec(tree->viewport()->mapToGlobal(pos));
@@ -465,6 +547,8 @@ View::View(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     connect(m_search, &SearchTab::artistSelected,          this, &View::artistSelected);
     connect(m_search, &SearchTab::trackPlayRequested,      this, &View::trackPlayRequested);
     connect(m_search, &SearchTab::addToPlaylistRequested,  this, &View::addToPlaylistRequested);
+    connect(m_search, &SearchTab::favTrackRequested,       this, &View::favTrackRequested);
+    connect(m_search, &SearchTab::favAlbumRequested,       this, &View::favAlbumRequested);
 }
 
 } // namespace SidePanel

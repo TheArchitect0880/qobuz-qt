@@ -56,6 +56,9 @@ enum QobuzEvent {
     EV_PLAYBACK_FINISHED     = 42,
     EV_PREFETCH_READY        = 43,
     EV_PREFETCH_FAILED       = 44,
+    EV_AUTH_EXPIRED          = 45,
+    EV_AUTH_REFRESH_FAILED   = 46,
+    EV_ARTIST_RELEASES_ERR   = 47,
 };
 
 // Callback signature
@@ -69,17 +72,25 @@ void                qobuz_backend_free(QobuzBackendOpaque *backend);
 void qobuz_backend_login(QobuzBackendOpaque *backend, const char *email, const char *password);
 void qobuz_backend_set_token(QobuzBackendOpaque *backend, const char *token);
 void qobuz_backend_restore_session(QobuzBackendOpaque *backend, const char *token, const char *refresh_token, uint64_t expires_at);
+void qobuz_backend_logout(QobuzBackendOpaque *backend);
 void qobuz_backend_refresh_auth(QobuzBackendOpaque *backend);
 void qobuz_backend_get_user(QobuzBackendOpaque *backend);
 
+// OS credential storage (returns an allocated error string, or NULL on success)
+char *qobuz_backend_store_auth(const char *token, const char *refresh_token, uint64_t expires_at);
+// Returns an allocated JSON object: {"status":"ok"|"none"|"error",...}
+char *qobuz_backend_load_auth(void);
+char *qobuz_backend_delete_auth(void);
+void  qobuz_backend_free_string(char *value);
+
 // Catalog
-void qobuz_backend_search(QobuzBackendOpaque *backend, const char *query, uint32_t offset, uint32_t limit);
-void qobuz_backend_most_popular_search(QobuzBackendOpaque *backend, const char *query, uint32_t limit);
+void qobuz_backend_search(QobuzBackendOpaque *backend, const char *query, uint32_t offset, uint32_t limit, uint64_t request_id);
+void qobuz_backend_most_popular_search(QobuzBackendOpaque *backend, const char *query, uint32_t limit, uint64_t request_id);
 void qobuz_backend_get_dynamic_suggestions(QobuzBackendOpaque *backend, const char *listened_track_ids_json, const char *tracks_to_analyze_json, uint32_t limit, uint64_t request_id);
-void qobuz_backend_get_album(QobuzBackendOpaque *backend, const char *album_id);
-void qobuz_backend_get_artist(QobuzBackendOpaque *backend, int64_t artist_id);
-void qobuz_backend_get_playlist(QobuzBackendOpaque *backend, int64_t playlist_id, uint32_t offset, uint32_t limit);
-void qobuz_backend_get_playlist_all(QobuzBackendOpaque *backend, int64_t playlist_id);
+void qobuz_backend_get_album(QobuzBackendOpaque *backend, const char *album_id, bool background, uint64_t request_id);
+void qobuz_backend_get_artist(QobuzBackendOpaque *backend, int64_t artist_id, uint64_t request_id);
+void qobuz_backend_get_playlist(QobuzBackendOpaque *backend, int64_t playlist_id, uint32_t offset, uint32_t limit, uint64_t request_id);
+void qobuz_backend_get_playlist_all(QobuzBackendOpaque *backend, int64_t playlist_id, uint64_t request_id);
 
 // Favorites
 void qobuz_backend_get_fav_tracks(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit);
@@ -112,7 +123,7 @@ void qobuz_backend_cancel_prefetch(QobuzBackendOpaque *backend);
 void qobuz_backend_get_artist_releases(QobuzBackendOpaque *backend, int64_t artist_id, const char *release_type, uint32_t limit, uint32_t offset);
 
 // Deep shuffle: fetch tracks from multiple albums (album_ids_json is a JSON array of strings)
-void qobuz_backend_get_albums_tracks(QobuzBackendOpaque *backend, const char *album_ids_json);
+void qobuz_backend_get_albums_tracks(QobuzBackendOpaque *backend, const char *album_ids_json, uint64_t request_id);
 
 // Browse
 void qobuz_backend_get_genres(QobuzBackendOpaque *backend);

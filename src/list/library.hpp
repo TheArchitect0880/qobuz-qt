@@ -21,6 +21,7 @@ namespace List
         explicit Library(QobuzBackend *backend, QWidget *parent = nullptr);
 
         void refresh();
+        void clearUserData();
 
     signals:
         /// Emitted when the user selects a node that should load tracks.

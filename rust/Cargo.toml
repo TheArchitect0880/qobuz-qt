@@ -5,7 +5,7 @@ edition = "2021"
 
 [lib]
 name = "qobuz_backend"
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 # HTTP client – blocking feature is needed by the audio decoder
@@ -15,6 +15,9 @@ tokio = { version = "1", features = ["full"] }
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# OS credential store (Secret Service / macOS Keychain / Windows Credential Manager)
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 
 # Audio decoding + output
 symphonia = { version = "0.5", features = ["all"] }

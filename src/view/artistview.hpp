@@ -1,46 +1,43 @@
 #pragma once
 
-#include "albumlistview.hpp"
 #include "../list/tracks.hpp"
 #include "../backend/qobuzbackend.hpp"
 #include "../playqueue.hpp"
 
 #include <QWidget>
-#include <QLabel>
-#include <QTextEdit>
-#include <QPushButton>
-#include <QNetworkAccessManager>
-#include <QJsonObject>
+#include <QHash>
 #include <QJsonArray>
+#include <QJsonObject>
+#include <QLabel>
+#include <QPixmap>
+#include <QPushButton>
 #include <QSet>
+#include <QVector>
 
-class AlbumListView;
+class QAction;
+class QButtonGroup;
+class QHideEvent;
+class QListWidget;
+class QMenu;
+class QNetworkAccessManager;
+class QNetworkReply;
+class QScrollArea;
+class QListWidgetItem;
+class ArtistAlbumGrid;
+class AlbumQueueHelper;
 
-/// One collapsible section (Albums / EPs / Live / etc.) inside ArtistView.
-class ArtistSection : public QWidget
-{
-    Q_OBJECT
-public:
-    explicit ArtistSection(const QString &title, const QString &releaseType, QWidget *parent = nullptr);
-
-    void setAlbums(const QJsonArray &albums);
-    bool isEmpty() const;
-    QStringList albumIds() const;
-    void setArtistPageMode();
-
-signals:
-    void albumSelected(const QString &albumId);
-
-private:
-    QString        m_baseTitle;
-    QString        m_releaseType;
-    QPushButton   *m_toggle       = nullptr;
-    AlbumListView *m_list         = nullptr;
-
-    void updateToggleText();
+struct ArtistReleaseState {
+    QJsonArray items;
+    bool loaded = false;
+    bool loading = false;
+    bool failed = false;
+    bool hasMore = false;
+    int nextOffset = 0;
+    QString error;
 };
 
-/// Artist detail page.
+/// Artist detail page with a compact header, top tracks, and a cover-art
+/// discography grid with release-type filters.
 class ArtistView : public QWidget
 {
     Q_OBJECT
@@ -50,43 +47,118 @@ public:
 
     void setArtist(const QJsonObject &artist);
     void setReleases(const QString &releaseType, const QJsonArray &items,
-                     bool hasMore = false, int offset = 0);
+                     bool hasMore = false, int offset = 0, qint64 artistId = 0);
+    void setReleasesFailed(const QString &releaseType, qint64 artistId,
+                           int offset, const QString &error);
     void setFavArtistIds(const QSet<qint64> &ids);
-    void onDeepShuffleTracks(const QJsonArray &tracks);
+    void setFavAlbumIds(const QSet<QString> &ids);
+    void setFavTrackIds(const QSet<qint64> &ids);
+    void addFavTrackId(qint64 id);
+    void removeFavTrackId(qint64 id);
+    void setUserPlaylists(const QVector<QPair<qint64, QString>> &playlists);
+    void setPlayingTrackId(qint64 id);
+    void onDeepShuffleTracks(const QJsonArray &tracks, quint64 requestId);
+
+    QString currentFilter() const { return m_currentFilter; }
+    int verticalScrollPosition() const;
+    void restoreViewState(const QString &filter, int scrollPosition);
 
 signals:
     void albumSelected(const QString &albumId);
+    void artistRequested(qint64 artistId);
     void playTrackRequested(qint64 trackId);
+    void favTrackRequested(qint64 trackId, bool favorite);
+    void downloadTracksRequested(const QVector<qint64> &trackIds);
+    void addToPlaylistRequested(qint64 trackId, qint64 playlistId);
+    void albumFavoriteToggled(const QString &albumId, bool favorite);
+    void downloadAlbumRequested(const QString &albumId);
+
+protected:
+    void hideEvent(QHideEvent *event) override;
 
 private:
-    QobuzBackend *m_backend    = nullptr;
-    PlayQueue    *m_queue      = nullptr;
-    qint64        m_artistId   = 0;
+    QobuzBackend *m_backend = nullptr;
+    PlayQueue    *m_queue   = nullptr;
+    qint64        m_artistId = 0;
 
-    // Header widgets
-    QLabel                *m_artLabel   = nullptr;
-    QLabel                *m_nameLabel  = nullptr;
-    QTextEdit             *m_bioEdit    = nullptr;
-    QPushButton           *m_playBtn       = nullptr;
-    QPushButton           *m_shuffleTopBtn = nullptr;
-    QPushButton           *m_shuffleBtn    = nullptr;
-    QPushButton           *m_favBtn        = nullptr;
-    QNetworkAccessManager *m_nam        = nullptr;
+    // Header
+    QLabel                *m_artLabel    = nullptr;
+    QLabel                *m_nameLabel   = nullptr;
+    QLabel                *m_bioLabel    = nullptr;
+    QPushButton           *m_bioReadMore = nullptr;
+    QPushButton           *m_playBtn     = nullptr;
+    QPushButton           *m_shuffleBtn  = nullptr;
+    QPushButton           *m_favBtn      = nullptr;
+    QMenu                 *m_shuffleMenu = nullptr;
+    QAction               *m_shuffleTopAction = nullptr;
+    QAction               *m_shuffleAllAction = nullptr;
+    QNetworkAccessManager *m_nam         = nullptr;
+    AlbumQueueHelper      *m_albumQueueHelper = nullptr;
     QString                m_currentArtUrl;
-    bool                   m_isFaved    = false;
+    QStringList            m_portraitCandidates;
+    int                    m_portraitGeneration = 0;
+    QString                m_bioFullText;
+    bool                   m_isFaved     = false;
     QSet<qint64>           m_favArtistIds;
+    QSet<QString>          m_favAlbumIds;
 
-    // Popular tracks section
+    // Scroll / content
+    QScrollArea *m_scroll = nullptr;
+
+    // Top tracks
     QWidget      *m_topTracksSection = nullptr;
     QPushButton  *m_topTracksToggle  = nullptr;
     List::Tracks *m_topTracks        = nullptr;
+    QPushButton  *m_topTracksMoreBtn = nullptr;
+    QJsonArray    m_topTracksData;
+    bool          m_topTracksExpanded = false;
 
-    // Release sections
-    ArtistSection *m_secAlbums       = nullptr;
-    ArtistSection *m_secEps          = nullptr;
-    ArtistSection *m_secLive         = nullptr;
-    ArtistSection *m_secCompilations = nullptr;
-    ArtistSection *m_secOther        = nullptr;
+    // Discography
+    QButtonGroup *m_filterGroup = nullptr;
+    QHash<QString, QPushButton *> m_filterButtons;
+    QHash<QString, ArtistReleaseState> m_releases;
+    ArtistAlbumGrid *m_albumGrid = nullptr;
+    QLabel          *m_releaseStatus  = nullptr;
+    QPushButton     *m_releaseRetryBtn = nullptr;
+    QPushButton     *m_loadMoreBtn     = nullptr;
+    QString          m_currentFilter = QStringLiteral("album");
+    bool             m_userSelectedFilter = false;
+    int              m_pendingScrollRestore = -1;
+
+    // Covers
+    QHash<QString, QPixmap> m_coverCache;
+    QSet<QString> m_pendingCovers;
+    QSet<QString> m_failedCovers;
+
+    // Deep shuffle correlation
+    quint64 m_deepShuffleRequestId = 0;
+
+    // Avoid double-opening an album when both doubleClicked and activated fire.
+    QString m_lastActivatedAlbumId;
+    qint64  m_lastActivatedMs = 0;
+
+    static QStringList releaseTypes();
+    static QString releaseTypeLabel(const QString &type);
+
+    void updateTopTracksLayout();
+    void updateTopTracksSection();
+    void updateFilterButtons();
+    void setCurrentFilter(const QString &type, bool userInitiated);
+    void rebuildAlbumGrid();
+    void updateReleaseStatus();
+    void updateDiscographyUi();
+    void scheduleScrollRestore();
+    void requestReleasePage(const QString &type, int offset);
+    void maybeSelectInitialFilter();
+    void updateShuffleAvailability();
+    void showBioDialog();
+
+    void queueCoverFetch(const QString &url);
+    void applyCoverToGrid(const QString &url, const QPixmap &pixmap);
+    void activateAlbumItem(QListWidgetItem *item);
+    void onAlbumContextMenu(const QPoint &pos);
+    QStringList portraitCandidates(const QJsonObject &artist) const;
+    void requestNextPortrait();
 
     QStringList allAlbumIds() const;
     void setFaved(bool faved);

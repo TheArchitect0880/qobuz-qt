@@ -73,9 +73,82 @@ void QobuzBackend::restoreSession(const QString &token, const QString &refreshTo
         static_cast<quint64>(qMax<qint64>(0, expiresAt)));
 }
 
+void QobuzBackend::logout()
+{
+    qobuz_backend_logout(m_backend);
+}
+
 void QobuzBackend::refreshAuth()
 {
     qobuz_backend_refresh_auth(m_backend);
+}
+
+StoredAuthLoadResult QobuzBackend::loadStoredAuth(StoredAuthCredentials &auth, QString *error)
+{
+    auth = {};
+    char *raw = qobuz_backend_load_auth();
+    if (!raw) {
+        if (error)
+            *error = tr("Credential store returned no response");
+        return StoredAuthLoadResult::Error;
+    }
+    const QByteArray bytes(raw);
+    qobuz_backend_free_string(raw);
+
+    const QJsonDocument doc = QJsonDocument::fromJson(bytes);
+    if (!doc.isObject()) {
+        if (error)
+            *error = tr("Credential store returned invalid data");
+        return StoredAuthLoadResult::Error;
+    }
+    const QJsonObject obj = doc.object();
+    const QString status = obj["status"].toString();
+    if (status == QStringLiteral("none"))
+        return StoredAuthLoadResult::NotFound;
+    if (status == QStringLiteral("error")) {
+        if (error)
+            *error = obj["error"].toString();
+        return StoredAuthLoadResult::Error;
+    }
+    if (status != QStringLiteral("ok")) {
+        if (error)
+            *error = tr("Credential store returned an unknown status");
+        return StoredAuthLoadResult::Error;
+    }
+
+    auth.token = obj["token"].toString();
+    auth.refreshToken = obj["refresh_token"].toString();
+    auth.expiresAt = static_cast<qint64>(obj["expires_at"].toDouble());
+    if (auth.token.isEmpty() && auth.refreshToken.isEmpty())
+        return StoredAuthLoadResult::NotFound;
+    return StoredAuthLoadResult::Found;
+}
+
+bool QobuzBackend::storeStoredAuth(const StoredAuthCredentials &auth, QString *error)
+{
+    const QByteArray token = auth.token.toUtf8();
+    const QByteArray refresh = auth.refreshToken.toUtf8();
+    char *raw = qobuz_backend_store_auth(
+        token.constData(),
+        refresh.constData(),
+        static_cast<quint64>(qMax<qint64>(0, auth.expiresAt)));
+    if (!raw)
+        return true;
+    if (error)
+        *error = QString::fromUtf8(raw);
+    qobuz_backend_free_string(raw);
+    return false;
+}
+
+bool QobuzBackend::deleteStoredAuth(QString *error)
+{
+    char *raw = qobuz_backend_delete_auth();
+    if (!raw)
+        return true;
+    if (error)
+        *error = QString::fromUtf8(raw);
+    qobuz_backend_free_string(raw);
+    return false;
 }
 
 void QobuzBackend::getUser()
@@ -85,14 +158,14 @@ void QobuzBackend::getUser()
 
 // ---- catalog ----
 
-void QobuzBackend::search(const QString &query, quint32 offset, quint32 limit)
+void QobuzBackend::search(const QString &query, quint32 offset, quint32 limit, quint64 requestId)
 {
-    qobuz_backend_search(m_backend, query.toUtf8().constData(), offset, limit);
+    qobuz_backend_search(m_backend, query.toUtf8().constData(), offset, limit, requestId);
 }
 
-void QobuzBackend::mostPopularSearch(const QString &query, quint32 limit)
+void QobuzBackend::mostPopularSearch(const QString &query, quint32 limit, quint64 requestId)
 {
-    qobuz_backend_most_popular_search(m_backend, query.toUtf8().constData(), limit);
+    qobuz_backend_most_popular_search(m_backend, query.toUtf8().constData(), limit, requestId);
 }
 
 void QobuzBackend::getDynamicSuggestions(const QJsonArray &listenedTrackIds, const QJsonArray &tracksToAnalyze, quint32 limit, quint64 requestId)
@@ -107,14 +180,24 @@ void QobuzBackend::getDynamicSuggestions(const QJsonArray &listenedTrackIds, con
         requestId);
 }
 
-void QobuzBackend::getAlbum(const QString &albumId)
+quint64 QobuzBackend::getAlbum(const QString &albumId, bool background)
 {
-    qobuz_backend_get_album(m_backend, albumId.toUtf8().constData());
+    const quint64 requestId = m_nextRequestId++;
+    if (!background)
+        m_latestNavRequest = requestId;
+    qobuz_backend_get_album(
+        m_backend,
+        albumId.toUtf8().constData(),
+        background,
+        requestId);
+    return requestId;
 }
 
 void QobuzBackend::getArtist(qint64 artistId)
 {
-    qobuz_backend_get_artist(m_backend, artistId);
+    const quint64 requestId = m_nextRequestId++;
+    m_latestNavRequest = requestId;
+    qobuz_backend_get_artist(m_backend, artistId, requestId);
 }
 
 void QobuzBackend::getArtistReleases(qint64 artistId, const QString &releaseType, quint32 limit, quint32 offset)
@@ -123,21 +206,34 @@ void QobuzBackend::getArtistReleases(qint64 artistId, const QString &releaseType
                                       releaseType.toUtf8().constData(), limit, offset);
 }
 
-void QobuzBackend::getAlbumsTracks(const QStringList &albumIds)
+quint64 QobuzBackend::getAlbumsTracks(const QStringList &albumIds)
 {
+    const quint64 requestId = m_nextRequestId++;
     const QJsonArray arr = QJsonArray::fromStringList(albumIds);
     const QByteArray json = QJsonDocument(arr).toJson(QJsonDocument::Compact);
-    qobuz_backend_get_albums_tracks(m_backend, json.constData());
+    qobuz_backend_get_albums_tracks(m_backend, json.constData(), requestId);
+    return requestId;
 }
 
 void QobuzBackend::getPlaylist(qint64 playlistId, quint32 offset, quint32 limit)
 {
-    qobuz_backend_get_playlist(m_backend, playlistId, offset, limit);
+    const quint64 requestId = m_nextRequestId++;
+    if (offset == 0)
+        m_latestNavRequest = requestId;
+    qobuz_backend_get_playlist(m_backend, playlistId, offset, limit, requestId);
 }
 
 void QobuzBackend::getPlaylistAll(qint64 playlistId)
 {
-    qobuz_backend_get_playlist_all(m_backend, playlistId);
+    const quint64 requestId = m_nextRequestId++;
+    m_latestNavRequest = requestId;
+    qobuz_backend_get_playlist_all(m_backend, playlistId, requestId);
+}
+
+void QobuzBackend::invalidatePendingNavigation()
+{
+    // Reserve a request id no in-flight response can match.
+    m_latestNavRequest = m_nextRequestId++;
 }
 
 void QobuzBackend::getGenres()
@@ -381,34 +477,75 @@ void QobuzBackend::onEvent(int eventType, const QString &json)
             obj["refresh_token"].toString(),
             static_cast<qint64>(obj["expires_at"].toDouble()));
         break;
+    case EV_AUTH_REFRESH_FAILED:
+        emit authRefreshFailed(obj["error"].toString());
+        break;
+    case EV_AUTH_EXPIRED:
+        emit authExpired(obj["error"].toString());
+        break;
     case EV_SEARCH_OK:
         emit searchResult(obj);
         break;
     case EV_MOST_POPULAR_OK:
         emit mostPopularResult(obj);
         break;
-    case EV_SEARCH_ERR:
-        emit error(obj["error"].toString());
+    case EV_SEARCH_ERR: {
+        const quint64 requestId = static_cast<quint64>(obj["_request_id"].toDouble());
+        const QString message = obj["error"].toString();
+        if (requestId != 0)
+            emit searchFailed(requestId, obj["_kind"].toString(), message);
+        else
+            emit error(message);
         break;
-    case EV_ALBUM_OK:
-        emit albumLoaded(obj);
+    }
+    case EV_ALBUM_OK: {
+        const quint64 requestId = static_cast<quint64>(obj["_request_id"].toDouble());
+        const bool background = obj["_background"].toBool();
+        if (background) {
+            emit albumLookupLoaded(obj);
+        } else if (requestId == 0 || requestId == m_latestNavRequest) {
+            emit albumLookupLoaded(obj);
+            emit albumLoaded(obj);
+        }
         break;
-    case EV_ALBUM_ERR:
-        emit error(obj["error"].toString());
+    }
+    case EV_ALBUM_ERR: {
+        const quint64 requestId = static_cast<quint64>(obj["_request_id"].toDouble());
+        const bool background = obj["_background"].toBool();
+        if (background)
+            emit error(tr("Could not queue album: %1").arg(obj["error"].toString()));
+        else if (requestId == 0 || requestId == m_latestNavRequest)
+            emit error(obj["error"].toString());
         break;
-    case EV_ARTIST_OK:
-        emit artistLoaded(obj);
+    }
+    case EV_ARTIST_OK: {
+        const quint64 requestId = static_cast<quint64>(obj["_request_id"].toDouble());
+        if (requestId == 0 || requestId == m_latestNavRequest)
+            emit artistLoaded(obj);
         break;
+    }
     case EV_ARTIST_RELEASES_OK:
         emit artistReleasesLoaded(
             obj["release_type"].toString(),
             obj["items"].toArray(),
             obj["has_more"].toBool(),
-            obj["offset"].toInt()
+            obj["offset"].toInt(),
+            static_cast<qint64>(obj["artist_id"].toDouble())
+        );
+        break;
+    case EV_ARTIST_RELEASES_ERR:
+        emit artistReleasesFailed(
+            obj["release_type"].toString(),
+            static_cast<qint64>(obj["artist_id"].toDouble()),
+            obj["offset"].toInt(),
+            obj["error"].toString()
         );
         break;
     case EV_DEEP_SHUFFLE_OK:
-        emit deepShuffleTracksLoaded(obj["tracks"].toArray());
+        emit deepShuffleTracksLoaded(
+            obj["tracks"].toArray(),
+            static_cast<quint64>(obj["_request_id"].toDouble())
+        );
         break;
     case EV_DYNAMIC_SUGGEST_OK:
         emit dynamicSuggestionsLoaded(obj);
@@ -428,15 +565,26 @@ void QobuzBackend::onEvent(int eventType, const QString &json)
     case EV_PLAYLIST_SEARCH_OK:
         emit playlistSearchLoaded(obj);
         break;
-    case EV_ARTIST_ERR:
-        emit error(obj["error"].toString());
+    case EV_ARTIST_ERR: {
+        const quint64 requestId = static_cast<quint64>(obj["_request_id"].toDouble());
+        if (requestId == 0 || requestId == m_latestNavRequest)
+            emit error(obj["error"].toString());
         break;
-    case EV_PLAYLIST_OK:
+    }
+    case EV_PLAYLIST_OK: {
+        const quint64 requestId = static_cast<quint64>(obj["_request_id"].toDouble());
+        const int offset = obj["tracks"].toObject()["offset"].toInt(0);
+        if (offset == 0 && requestId != 0 && requestId != m_latestNavRequest)
+            break;
         emit playlistLoaded(obj);
         break;
-    case EV_PLAYLIST_ERR:
-        emit error(obj["error"].toString());
+    }
+    case EV_PLAYLIST_ERR: {
+        const quint64 requestId = static_cast<quint64>(obj["_request_id"].toDouble());
+        if (requestId == 0 || requestId == m_latestNavRequest)
+            emit error(obj["error"].toString());
         break;
+    }
     case EV_FAV_TRACKS_OK:
         emit favTracksLoaded(obj);
         break;

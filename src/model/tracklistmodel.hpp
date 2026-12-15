@@ -70,6 +70,8 @@ public:
 
     /// Optimistically remove a row (e.g. after deleting from playlist).
     void removeTrack(int row);
+    /// Remove the row matching a specific playlist-track occurrence.
+    bool removeTrackByPlaylistId(qint64 playlistTrackId);
 
     const TrackItem &trackAt(int row) const { return m_tracks.at(row); }
 

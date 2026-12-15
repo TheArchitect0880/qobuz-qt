@@ -1,4 +1,5 @@
 #include "login.hpp"
+#include "../util/settings.hpp"
 
 #include <QVBoxLayout>
 #include <QFormLayout>
@@ -24,6 +25,7 @@ LoginDialog::LoginDialog(QWidget *parent) : QDialog(parent)
     form->setLabelAlignment(Qt::AlignRight);
 
     m_email    = new QLineEdit(this);
+    m_email->setText(AppSettings::instance().userEmail());
     m_password = new QLineEdit(this);
     m_password->setEchoMode(QLineEdit::Password);
 
@@ -33,7 +35,7 @@ LoginDialog::LoginDialog(QWidget *parent) : QDialog(parent)
 
     // Remember checkbox
     m_remember = new QCheckBox(tr("Remember me"), this);
-    m_remember->setChecked(true);
+    m_remember->setChecked(AppSettings::instance().rememberLogin());
     layout->addWidget(m_remember);
 
     // Error label (hidden until needed)
@@ -56,7 +58,13 @@ LoginDialog::LoginDialog(QWidget *parent) : QDialog(parent)
 
     connect(m_loginBtn, &QPushButton::clicked, this, [this] {
         m_errorLbl->hide();
-        emit loginRequested(m_email->text().trimmed(), m_password->text());
+        const QString email = m_email->text().trimmed();
+        if (email.isEmpty() || m_password->text().isEmpty()) {
+            setError(tr("Enter your e-mail and password."));
+            return;
+        }
+        setBusy(true);
+        emit loginRequested(email, m_password->text());
     });
     connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
 

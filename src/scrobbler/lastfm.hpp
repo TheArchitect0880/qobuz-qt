@@ -27,15 +27,19 @@ public:
         , m_nam(new QNetworkAccessManager(this))
     {}
 
-    /// Authenticate via auth.getMobileSession and store the session key.
-    /// callback(success, errorMessage)
+    /// Authenticate via auth.getMobileSession.
+    /// callback(success, errorMessage, sessionKey)
     void authenticate(const QString &username, const QString &password,
-                      std::function<void(bool, const QString &)> callback)
+                      std::function<void(bool, const QString &, const QString &)> callback,
+                      const QString &apiKeyOverride = QString(),
+                      const QString &apiSecretOverride = QString())
     {
-        const QString apiKey    = AppSettings::instance().lastFmApiKey();
-        const QString apiSecret = AppSettings::instance().lastFmApiSecret();
+        const QString apiKey = apiKeyOverride.isEmpty()
+            ? AppSettings::instance().lastFmApiKey() : apiKeyOverride;
+        const QString apiSecret = apiSecretOverride.isEmpty()
+            ? AppSettings::instance().lastFmApiSecret() : apiSecretOverride;
         if (apiKey.isEmpty() || apiSecret.isEmpty()) {
-            callback(false, tr("API key or secret is not set."));
+            callback(false, tr("API key or secret is not set."), {});
             return;
         }
 
@@ -52,12 +56,10 @@ public:
             reply->deleteLater();
             const QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
             const QString key = obj["session"].toObject()["key"].toString();
-            if (!key.isEmpty()) {
-                AppSettings::instance().setLastFmSessionKey(key);
-                callback(true, {});
-            } else {
-                callback(false, obj["message"].toString(tr("Authentication failed.")));
-            }
+            if (!key.isEmpty())
+                callback(true, {}, key);
+            else
+                callback(false, obj["message"].toString(tr("Authentication failed.")), {});
         });
     }
 

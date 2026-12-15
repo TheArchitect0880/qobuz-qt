@@ -12,6 +12,9 @@
 #include <QJsonObject>
 #include <QVector>
 #include <QPair>
+#include <QSet>
+class QLabel;
+class QPushButton;
 
 namespace SidePanel
 {
@@ -22,17 +25,22 @@ namespace SidePanel
         explicit SearchTab(QobuzBackend *backend, PlayQueue *queue, QWidget *parent = nullptr);
 
         void focusSearchBox();
+        void clearResults();
         void setUserPlaylists(const QVector<QPair<qint64, QString>> &playlists);
+        void setFavTrackIds(const QSet<qint64> &ids) { m_favTrackIds = ids; }
 
     signals:
         void albumSelected(const QString &albumId);
         void artistSelected(qint64 artistId);
         void trackPlayRequested(qint64 trackId);
         void addToPlaylistRequested(qint64 trackId, qint64 playlistId);
+        void favTrackRequested(qint64 trackId, bool favorite);
+        void favAlbumRequested(const QString &albumId);
 
     private slots:
         void onSearchResult(const QJsonObject &result);
         void onMostPopularResult(const QJsonObject &result);
+        void onSearchFailed(quint64 requestId, const QString &kind, const QString &error);
         void onSearchSubmit();
         void onItemDoubleClicked(QTreeWidgetItem *item, int column);
 
@@ -41,12 +49,21 @@ namespace SidePanel
         PlayQueue        *m_queue      = nullptr;
         AlbumQueueHelper *m_albumQueueHelper = nullptr;
         QLineEdit        *m_searchBox  = nullptr;
+        QPushButton      *m_searchBtn  = nullptr;
+        QLabel           *m_statusLabel = nullptr;
         QTabWidget       *m_resultTabs = nullptr;
         QTreeWidget      *m_topResults = nullptr;
         QTreeWidget      *m_trackResults  = nullptr;
         QTreeWidget      *m_albumResults  = nullptr;
         QTreeWidget      *m_artistResults = nullptr;
         QVector<QPair<qint64, QString>> m_userPlaylists;
+        QSet<qint64>      m_favTrackIds;
+        quint64           m_searchRequestId = 0;
+        bool              m_pendingSearch = false;
+        bool              m_pendingPopular = false;
+        QString           m_searchError;
+
+        void updateSearchStatus();
 
         void onTopResultContextMenu(const QPoint &pos);
         void onTrackContextMenu(const QPoint &pos);
@@ -72,6 +89,8 @@ namespace SidePanel
         void artistSelected(qint64 artistId);
         void trackPlayRequested(qint64 trackId);
         void addToPlaylistRequested(qint64 trackId, qint64 playlistId);
+        void favTrackRequested(qint64 trackId, bool favorite);
+        void favAlbumRequested(const QString &albumId);
 
     private:
         SearchTab *m_search = nullptr;

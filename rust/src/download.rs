@@ -359,7 +359,10 @@ where
     if first.is_ok() {
         return first;
     }
-    eprintln!("[download] retrying direct download after error: {}", first.unwrap_err());
+    eprintln!(
+        "[download] retrying direct download after error: {}",
+        first.unwrap_err()
+    );
     download_to_file_once(url, output, cancel, &mut on_progress).await
 }
 
@@ -372,9 +375,11 @@ where
         .get(url)
         .send()
         .await
-        .with_context(|| format!("request failed for {url}"))?
+        .map_err(|err| anyhow::Error::new(err.without_url()))
+        .context("request failed")?
         .error_for_status()
-        .with_context(|| format!("bad response for {url}"))?;
+        .map_err(|err| anyhow::Error::new(err.without_url()))
+        .context("bad response")?;
 
     let total = response.content_length();
     if let Some(parent) = output.parent() {
@@ -531,10 +536,10 @@ async fn download_segment(url: &str, cancel: Option<&Arc<AtomicBool>>) -> Result
                         }
                         return Ok(bytes.to_vec());
                     }
-                    Err(err) => last_error = err.to_string(),
+                    Err(err) => last_error = err.without_url().to_string(),
                 }
             }
-            Err(err) => last_error = err.to_string(),
+            Err(err) => last_error = err.without_url().to_string(),
         }
     }
     anyhow::bail!("backup segment download failed: {last_error}")

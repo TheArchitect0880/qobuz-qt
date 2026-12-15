@@ -3,6 +3,7 @@
 #include <QString>
 #include <QByteArray>
 #include <QDir>
+#include <QSize>
 #include <QSettings>
 
 class AppSettings
@@ -14,14 +15,17 @@ public:
         return inst;
     }
 
+    // Legacy plaintext keys (read only for one-time migration to the OS keyring).
     QString authToken() const        { return m_settings.value("auth/token").toString(); }
-    void setAuthToken(const QString &t) { m_settings.setValue("auth/token", t); }
-
     QString authRefreshToken() const { return m_settings.value("auth/refresh_token").toString(); }
-    void setAuthRefreshToken(const QString &t) { m_settings.setValue("auth/refresh_token", t); }
-
     qint64 authExpiresAt() const     { return m_settings.value("auth/expires_at", 0LL).toLongLong(); }
-    void setAuthExpiresAt(qint64 t)  { m_settings.setValue("auth/expires_at", t); }
+    void clearStoredAuthTokens()
+    {
+        m_settings.remove("auth/token");
+        m_settings.remove("auth/refresh_token");
+        m_settings.remove("auth/expires_at");
+        m_settings.sync();
+    }
 
     QString userEmail() const        { return m_settings.value("auth/email").toString(); }
     void setUserEmail(const QString &e) { m_settings.setValue("auth/email", e); }
@@ -128,11 +132,23 @@ public:
 
     int libraryDockWidth() const { return m_settings.value("ui/library_dock_width", -1).toInt(); }
     void setLibraryDockWidth(int width) { m_settings.setValue("ui/library_dock_width", width); }
+
+    QSize dockSize(const QString &name) const
+    {
+        return m_settings.value(QStringLiteral("ui/docks/%1/size").arg(name)).toSize();
+    }
+    void setDockSize(const QString &name, const QSize &size)
+    {
+        if (!name.isEmpty() && size.width() > 0 && size.height() > 0)
+            m_settings.setValue(QStringLiteral("ui/docks/%1/size").arg(name), size);
+    }
+
     void clearWindowLayout()
     {
         m_settings.remove("ui/window_geometry");
         m_settings.remove("ui/window_state");
         m_settings.remove("ui/library_dock_width");
+        m_settings.remove("ui/docks");
     }
 
 private:

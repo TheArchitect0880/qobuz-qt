@@ -4,6 +4,7 @@
 mod api;
 mod download;
 mod player;
+mod storage;
 
 use std::{
     collections::HashMap,
@@ -13,7 +14,7 @@ use std::{
     sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc},
 };
 
-use api::{Format, QobuzClient};
+use api::{is_auth_failure, AuthEvent, Format, QobuzClient};
 use download::{
     album_folder_path, build_audio_profile, build_tag_metadata, cover_art_url, download_artwork,
     download_qobuz_backup_to_file, download_to_file, file_extension, max_disc_number,
@@ -74,6 +75,9 @@ pub const EV_PLAYBACK_STARTED: c_int = 41;
 pub const EV_PLAYBACK_FINISHED: c_int = 42;
 pub const EV_PREFETCH_READY: c_int = 43;
 pub const EV_PREFETCH_FAILED: c_int = 44;
+pub const EV_AUTH_EXPIRED: c_int = 45;
+pub const EV_AUTH_REFRESH_FAILED: c_int = 46;
+pub const EV_ARTIST_RELEASES_ERR: c_int = 47;
 
 // ---------- Callback ----------
 
@@ -348,10 +352,37 @@ pub unsafe extern "C" fn qobuz_backend_new(
         Ok(r) => r,
         Err(_) => return std::ptr::null_mut(),
     };
-    let client = match QobuzClient::new() {
-        Ok(c) => Arc::new(Mutex::new(c)),
+    let mut client = match QobuzClient::new() {
+        Ok(c) => c,
         Err(_) => return std::ptr::null_mut(),
     };
+    let auth_cb = event_cb;
+    let auth_ud = SendPtr(userdata);
+    client.set_auth_notifier(Arc::new(move |event| match event {
+        AuthEvent::Refreshed {
+            token,
+            refresh_token,
+            expires_at,
+        } => call_cb(
+            auth_cb,
+            auth_ud,
+            EV_AUTH_REFRESH_OK,
+            &auth_json(&token, &refresh_token, expires_at),
+        ),
+        AuthEvent::Expired { message } => call_cb(
+            auth_cb,
+            auth_ud,
+            EV_AUTH_EXPIRED,
+            &serde_json::json!({ "error": message }).to_string(),
+        ),
+        AuthEvent::RefreshFailed { message } => call_cb(
+            auth_cb,
+            auth_ud,
+            EV_AUTH_REFRESH_FAILED,
+            &serde_json::json!({ "error": message }).to_string(),
+        ),
+    }));
+    let client = Arc::new(Mutex::new(client));
     let player = Player::new(event_cb, SendPtr(userdata));
 
     Box::into_raw(Box::new(Backend(BackendInner {
@@ -390,34 +421,11 @@ pub unsafe extern "C" fn qobuz_backend_login(
     let ud = inner.ud;
 
     spawn(inner, async move {
-        let result = client.lock().await.login(&email, &password).await;
+        let mut client_guard = client.lock().await;
+        let result = client_guard.login(&email, &password).await;
         let (ev, json) = match result {
             Ok(resp) => {
-                let token = resp
-                    .oauth2
-                    .as_ref()
-                    .and_then(|o| o.access_token.as_deref())
-                    .or(resp.user_auth_token.as_deref())
-                    .unwrap_or("")
-                    .to_string();
-                let refresh_token = resp
-                    .oauth2
-                    .as_ref()
-                    .and_then(|o| o.refresh_token.as_deref())
-                    .unwrap_or("")
-                    .to_string();
-                let expires_at = resp
-                    .oauth2
-                    .as_ref()
-                    .and_then(|o| o.expires_in)
-                    .map(|expires_in| {
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_secs()
-                            + expires_in.max(0) as u64
-                    })
-                    .unwrap_or(0);
+                let (token, refresh_token, expires_at) = client_guard.auth_state();
                 let user_val = resp
                     .user
                     .as_ref()
@@ -426,9 +434,9 @@ pub unsafe extern "C" fn qobuz_backend_login(
                 (
                     EV_LOGIN_OK,
                     serde_json::json!({
-                        "token": token,
-                        "refresh_token": refresh_token,
-                        "expires_at": expires_at,
+                        "token": token.unwrap_or_default(),
+                        "refresh_token": refresh_token.unwrap_or_default(),
+                        "expires_at": expires_at.unwrap_or(0),
                         "user": user_val,
                     })
                     .to_string(),
@@ -465,30 +473,93 @@ pub unsafe extern "C" fn qobuz_backend_restore_session(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_logout(ptr: *mut Backend) {
+    let inner = &(*ptr).0;
+    inner.client.blocking_lock().clear_auth_state();
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_refresh_auth(ptr: *mut Backend) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
-    let cb = inner.cb;
-    let ud = inner.ud;
 
     spawn(inner, async move {
-        let result = {
-            let mut client = client.lock().await;
-            client.refresh_oauth_token().await.map(|_| client.auth_state())
-        };
-        let (ev, json) = match result {
-            Ok((token, refresh_token, expires_at)) => (
-                EV_AUTH_REFRESH_OK,
-                auth_json(
-                    token.as_deref().unwrap_or(""),
-                    refresh_token.as_deref().unwrap_or(""),
-                    expires_at.unwrap_or(0),
-                ),
-            ),
-            Err(e) => (EV_GENERIC_ERR, err_json(&e.to_string())),
-        };
-        call_cb(cb, ud, ev, &json);
+        // Success/failure is emitted through the AuthEvent notifier.
+        let _ = client.lock().await.refresh_oauth_token().await;
     });
+}
+
+// ---------- Credential storage (OS keyring) ----------
+
+fn string_to_c_ptr(value: String) -> *mut c_char {
+    let safe = value.replace('\0', "");
+    CString::new(safe)
+        .unwrap_or_else(|_| CString::new("").unwrap())
+        .into_raw()
+}
+
+fn error_to_c_ptr(message: String) -> *mut c_char {
+    if message.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        string_to_c_ptr(message)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_store_auth(
+    token: *const c_char,
+    refresh_token: *const c_char,
+    expires_at: u64,
+) -> *mut c_char {
+    let token = if token.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(token).to_string_lossy().into_owned()
+    };
+    let refresh_token = if refresh_token.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(refresh_token).to_string_lossy().into_owned()
+    };
+    match storage::store(&token, &refresh_token, expires_at) {
+        Ok(()) => std::ptr::null_mut(),
+        Err(err) => error_to_c_ptr(err),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_load_auth() -> *mut c_char {
+    let json = match storage::load() {
+        storage::LoadAuthResult::Ok(storage::LoadedAuth::Found(stored)) => serde_json::json!({
+            "status": "ok",
+            "token": stored.token,
+            "refresh_token": stored.refresh_token,
+            "expires_at": stored.expires_at,
+        }),
+        storage::LoadAuthResult::Ok(storage::LoadedAuth::NotFound) => {
+            serde_json::json!({ "status": "none" })
+        }
+        storage::LoadAuthResult::Error(err) => {
+            serde_json::json!({ "status": "error", "error": err })
+        }
+    };
+    string_to_c_ptr(json.to_string())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_delete_auth() -> *mut c_char {
+    match storage::delete() {
+        Ok(()) => std::ptr::null_mut(),
+        Err(err) => error_to_c_ptr(err),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        let _ = CString::from_raw(ptr);
+    }
 }
 
 // ---------- Search ----------
@@ -499,6 +570,7 @@ pub unsafe extern "C" fn qobuz_backend_search(
     query: *const c_char,
     offset: u32,
     limit: u32,
+    request_id: u64,
 ) {
     let inner = &(*ptr).0;
     let query = CStr::from_ptr(query).to_string_lossy().into_owned();
@@ -508,11 +580,23 @@ pub unsafe extern "C" fn qobuz_backend_search(
 
     spawn(inner, async move {
         let result = client.lock().await.search(&query, offset, limit).await;
-        let (ev, json) = match result {
-            Ok(r) => (EV_SEARCH_OK, serde_json::to_string(&r).unwrap_or_default()),
-            Err(e) => (EV_SEARCH_ERR, err_json(&e.to_string())),
-        };
-        call_cb(cb, ud, ev, &json);
+        match result {
+            Ok(r) => {
+                let mut v = serde_json::to_value(&r).unwrap_or_default();
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("_request_id".to_string(), serde_json::Value::from(request_id));
+                }
+                call_cb(cb, ud, EV_SEARCH_OK, &serde_json::to_string(&v).unwrap_or_default());
+            }
+            Err(e) => {
+                let payload = serde_json::json!({
+                    "error": e.to_string(),
+                    "_request_id": request_id,
+                    "_kind": "search",
+                });
+                call_cb(cb, ud, EV_SEARCH_ERR, &payload.to_string());
+            }
+        }
     });
 }
 
@@ -521,6 +605,7 @@ pub unsafe extern "C" fn qobuz_backend_most_popular_search(
     ptr: *mut Backend,
     query: *const c_char,
     limit: u32,
+    request_id: u64,
 ) {
     let inner = &(*ptr).0;
     let query = CStr::from_ptr(query).to_string_lossy().into_owned();
@@ -535,13 +620,25 @@ pub unsafe extern "C" fn qobuz_backend_most_popular_search(
             .get_most_popular(&query, 0, limit)
             .await;
         match result {
-            Ok(r) => call_cb(
-                cb,
-                ud,
-                EV_MOST_POPULAR_OK,
-                &serde_json::to_string(&r).unwrap_or_default(),
-            ),
-            Err(e) => call_cb(cb, ud, EV_SEARCH_ERR, &err_json(&e.to_string())),
+            Ok(mut r) => {
+                if let Some(obj) = r.as_object_mut() {
+                    obj.insert("_request_id".to_string(), serde_json::Value::from(request_id));
+                }
+                call_cb(
+                    cb,
+                    ud,
+                    EV_MOST_POPULAR_OK,
+                    &serde_json::to_string(&r).unwrap_or_default(),
+                );
+            }
+            Err(e) => {
+                let payload = serde_json::json!({
+                    "error": e.to_string(),
+                    "_request_id": request_id,
+                    "_kind": "most_popular",
+                });
+                call_cb(cb, ud, EV_SEARCH_ERR, &payload.to_string());
+            }
         }
     });
 }
@@ -620,7 +717,12 @@ pub unsafe extern "C" fn qobuz_backend_get_dynamic_suggestions(
 // ---------- Album ----------
 
 #[no_mangle]
-pub unsafe extern "C" fn qobuz_backend_get_album(ptr: *mut Backend, album_id: *const c_char) {
+pub unsafe extern "C" fn qobuz_backend_get_album(
+    ptr: *mut Backend,
+    album_id: *const c_char,
+    background: bool,
+    request_id: u64,
+) {
     let inner = &(*ptr).0;
     let album_id = CStr::from_ptr(album_id).to_string_lossy().into_owned();
     let client = inner.client.clone();
@@ -629,18 +731,35 @@ pub unsafe extern "C" fn qobuz_backend_get_album(ptr: *mut Backend, album_id: *c
 
     spawn(inner, async move {
         let result = client.lock().await.get_album(&album_id).await;
-        let (ev, json) = match result {
-            Ok(r) => (EV_ALBUM_OK, serde_json::to_string(&r).unwrap_or_default()),
-            Err(e) => (EV_ALBUM_ERR, err_json(&e.to_string())),
-        };
-        call_cb(cb, ud, ev, &json);
+        match result {
+            Ok(r) => {
+                let mut v = serde_json::to_value(&r).unwrap_or_default();
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("_background".to_string(), serde_json::Value::Bool(background));
+                    obj.insert("_request_id".to_string(), serde_json::Value::from(request_id));
+                }
+                call_cb(cb, ud, EV_ALBUM_OK, &serde_json::to_string(&v).unwrap_or_default());
+            }
+            Err(e) => {
+                let payload = serde_json::json!({
+                    "error": e.to_string(),
+                    "_background": background,
+                    "_request_id": request_id,
+                });
+                call_cb(cb, ud, EV_ALBUM_ERR, &payload.to_string());
+            }
+        }
     });
 }
 
 // ---------- Artist ----------
 
 #[no_mangle]
-pub unsafe extern "C" fn qobuz_backend_get_artist(ptr: *mut Backend, artist_id: i64) {
+pub unsafe extern "C" fn qobuz_backend_get_artist(
+    ptr: *mut Backend,
+    artist_id: i64,
+    request_id: u64,
+) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
     let cb = inner.cb;
@@ -648,11 +767,21 @@ pub unsafe extern "C" fn qobuz_backend_get_artist(ptr: *mut Backend, artist_id: 
 
     spawn(inner, async move {
         let result = client.lock().await.get_artist_page(artist_id).await;
-        let (ev, json) = match result {
-            Ok(r) => (EV_ARTIST_OK, serde_json::to_string(&r).unwrap_or_default()),
-            Err(e) => (EV_ARTIST_ERR, err_json(&e.to_string())),
-        };
-        call_cb(cb, ud, ev, &json);
+        match result {
+            Ok(mut r) => {
+                if let Some(obj) = r.as_object_mut() {
+                    obj.insert("_request_id".to_string(), serde_json::Value::from(request_id));
+                }
+                call_cb(cb, ud, EV_ARTIST_OK, &serde_json::to_string(&r).unwrap_or_default());
+            }
+            Err(e) => {
+                let payload = serde_json::json!({
+                    "error": e.to_string(),
+                    "_request_id": request_id,
+                });
+                call_cb(cb, ud, EV_ARTIST_ERR, &payload.to_string());
+            }
+        }
     });
 }
 
@@ -664,7 +793,7 @@ pub unsafe extern "C" fn qobuz_backend_get_artist_releases(
     artist_id: i64,
     release_type: *const c_char,
     limit: u32,
-    _offset: u32,
+    offset: u32,
 ) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
@@ -673,47 +802,52 @@ pub unsafe extern "C" fn qobuz_backend_get_artist_releases(
     let rtype = CStr::from_ptr(release_type).to_string_lossy().into_owned();
 
     spawn(inner, async move {
-        let mut all_items: Vec<serde_json::Value> = Vec::new();
-        let mut offset: u32 = 0;
-        loop {
-            let result = client
-                .lock()
-                .await
-                .get_artist_releases_list(artist_id, &rtype, limit, offset)
-                .await;
-            match result {
-                Ok(r) => {
-                    let obj = r.as_object().cloned().unwrap_or_default();
-                    if let Some(items) = obj.get("items").and_then(|v| v.as_array()) {
-                        all_items.extend(items.iter().cloned());
-                    }
-                    let has_more = obj
-                        .get("has_more")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    if !has_more {
-                        break;
-                    }
-                    offset += limit;
-                }
-                Err(e) => {
-                    call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
-                    return;
-                }
+        let result = client
+            .lock()
+            .await
+            .get_artist_releases_list(artist_id, &rtype, limit, offset)
+            .await;
+        match result {
+            Ok(r) => {
+                let obj = r.as_object().cloned().unwrap_or_default();
+                let items = obj
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let has_more = obj
+                    .get("has_more")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let out = serde_json::json!({
+                    "artist_id": artist_id,
+                    "release_type": rtype,
+                    "items": items,
+                    "has_more": has_more,
+                    "offset": offset
+                });
+                call_cb(
+                    cb,
+                    ud,
+                    EV_ARTIST_RELEASES_OK,
+                    &serde_json::to_string(&out).unwrap_or_default(),
+                );
+            }
+            Err(e) => {
+                let out = serde_json::json!({
+                    "artist_id": artist_id,
+                    "release_type": rtype,
+                    "offset": offset,
+                    "error": e.to_string()
+                });
+                call_cb(
+                    cb,
+                    ud,
+                    EV_ARTIST_RELEASES_ERR,
+                    &serde_json::to_string(&out).unwrap_or_default(),
+                );
             }
         }
-        let result = serde_json::json!({
-            "release_type": rtype,
-            "items": all_items,
-            "has_more": false,
-            "offset": 0
-        });
-        call_cb(
-            cb,
-            ud,
-            EV_ARTIST_RELEASES_OK,
-            &serde_json::to_string(&result).unwrap_or_default(),
-        );
     });
 }
 
@@ -723,6 +857,7 @@ pub unsafe extern "C" fn qobuz_backend_get_artist_releases(
 pub unsafe extern "C" fn qobuz_backend_get_albums_tracks(
     ptr: *mut Backend,
     album_ids_json: *const c_char,
+    request_id: u64,
 ) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
@@ -767,7 +902,10 @@ pub unsafe extern "C" fn qobuz_backend_get_albums_tracks(
                 }
             }
         }
-        let result = serde_json::json!({ "tracks": all_tracks });
+        let result = serde_json::json!({
+            "tracks": all_tracks,
+            "_request_id": request_id
+        });
         call_cb(
             cb,
             ud,
@@ -992,6 +1130,7 @@ pub unsafe extern "C" fn qobuz_backend_get_playlist(
     playlist_id: i64,
     offset: u32,
     limit: u32,
+    request_id: u64,
 ) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
@@ -1004,36 +1143,54 @@ pub unsafe extern "C" fn qobuz_backend_get_playlist(
             .await
             .get_playlist(playlist_id, offset, limit)
             .await;
-        let (ev, json) = match result {
-            Ok(r) => (
-                EV_PLAYLIST_OK,
-                serde_json::to_string(&r).unwrap_or_default(),
-            ),
-            Err(e) => (EV_PLAYLIST_ERR, err_json(&e.to_string())),
-        };
-        call_cb(cb, ud, ev, &json);
+        match result {
+            Ok(r) => {
+                let mut v = serde_json::to_value(&r).unwrap_or_default();
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("_request_id".to_string(), serde_json::Value::from(request_id));
+                }
+                call_cb(cb, ud, EV_PLAYLIST_OK, &serde_json::to_string(&v).unwrap_or_default());
+            }
+            Err(e) => {
+                let payload = serde_json::json!({
+                    "error": e.to_string(),
+                    "_request_id": request_id,
+                });
+                call_cb(cb, ud, EV_PLAYLIST_ERR, &payload.to_string());
+            }
+        }
     });
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn qobuz_backend_get_playlist_all(ptr: *mut Backend, playlist_id: i64) {
+pub unsafe extern "C" fn qobuz_backend_get_playlist_all(
+    ptr: *mut Backend,
+    playlist_id: i64,
+    request_id: u64,
+) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
     spawn(inner, async move {
         let result = client.lock().await.get_playlist_all(playlist_id).await;
-        let (ev, json) = match result {
+        match result {
             Ok(r) => {
                 let mut v = serde_json::to_value(&r).unwrap_or_default();
                 if let serde_json::Value::Object(ref mut obj) = v {
                     obj.insert("full_load".to_string(), serde_json::Value::Bool(true));
+                    obj.insert("_request_id".to_string(), serde_json::Value::from(request_id));
                 }
-                (EV_PLAYLIST_OK, serde_json::to_string(&v).unwrap_or_default())
+                call_cb(cb, ud, EV_PLAYLIST_OK, &serde_json::to_string(&v).unwrap_or_default());
             }
-            Err(e) => (EV_PLAYLIST_ERR, err_json(&e.to_string())),
-        };
-        call_cb(cb, ud, ev, &json);
+            Err(e) => {
+                let payload = serde_json::json!({
+                    "error": e.to_string(),
+                    "_request_id": request_id,
+                });
+                call_cb(cb, ud, EV_PLAYLIST_ERR, &payload.to_string());
+            }
+        }
     });
 }
 
@@ -1994,7 +2151,7 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
                 .await;
 
                 if let Err(err) = track_result {
-                    if is_cancelled_error(&err) {
+                    if is_cancelled_error(&err) || is_auth_failure(&err) {
                         cleanup_temporary_cover_art(shared_cover.clone(), settings.save_artwork).await;
                         return Err(err);
                     }
@@ -2169,7 +2326,7 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
                 .await;
 
                 if let Err(err) = track_result {
-                    if is_cancelled_error(&err) {
+                    if is_cancelled_error(&err) || is_auth_failure(&err) {
                         return Err(err);
                     }
                     failed_tracks += 1;

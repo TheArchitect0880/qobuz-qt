@@ -2,6 +2,7 @@
 
 #include <QSlider>
 #include <QMouseEvent>
+#include <QKeyEvent>
 
 /// A QSlider that jumps to the clicked position instead of only moving one step.
 class ClickableSlider : public QSlider
@@ -35,6 +36,26 @@ protected:
             emit sliderMoved(val);
         }
         QSlider::mouseMoveEvent(event);
+    }
+
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        QSlider::keyPressEvent(event);
+        switch (event->key()) {
+        case Qt::Key_Left:
+        case Qt::Key_Right:
+        case Qt::Key_Up:
+        case Qt::Key_Down:
+        case Qt::Key_PageUp:
+        case Qt::Key_PageDown:
+        case Qt::Key_Home:
+        case Qt::Key_End:
+            emit sliderPressed();
+            emit sliderReleased();
+            break;
+        default:
+            break;
+        }
     }
 
 private:

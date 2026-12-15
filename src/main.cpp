@@ -49,14 +49,18 @@ int main(int argc, char *argv[])
         "QToolBar { background: #111111; border-bottom: 1px solid #2a2a2a; spacing: 4px; }"
         "QDockWidget { border: none; }"
         "QDockWidget::title { background: #1e1e1e; padding: 4px 8px; font-weight: bold; }"
-        "QTreeView, QTreeWidget { border: none; outline: none; }"
-        "QTreeView::item:selected, QTreeWidget::item:selected { color: #101010; }"
+        "QTreeView, QTreeWidget, QListWidget { border: 1px solid transparent; outline: none; }"
+        "QTreeView:focus, QTreeWidget:focus, QListWidget:focus { border: 1px solid #FFB232; }"
+        "QTreeView::item:selected, QTreeWidget::item:selected, QListWidget::item:selected { color: #101010; }"
+        "QTabBar::tab { background: #1e1e1e; color: #bbb; padding: 5px 12px; border: 1px solid #2f2f2f; }"
+        "QTabBar::tab:selected { color: #FFB232; border-color: #FFB232; }"
         "QHeaderView::section { background: #1e1e1e; border: none;"
         "  border-right: 1px solid #2a2a2a; padding: 4px 8px; }"
         "QMenu { background: #1e1e1e; border: 1px solid #3a3a3a; }"
         "QMenu::item:selected { background: #FFB232; color: #101010; }"
         "QPushButton { background: #2a2a2a; border: 1px solid #3a3a3a; border-radius: 4px; padding: 4px 12px; }"
         "QPushButton:hover { background: #333333; border-color: #FFB232; }"
+        "QPushButton:focus, QToolButton:focus, QComboBox:focus { border: 1px solid #FFB232; }"
         "QPushButton:pressed { background: #FFB232; color: #101010; }"
         "QComboBox { background: #2a2a2a; border: 1px solid #3a3a3a; border-radius: 4px; padding: 3px 8px; }"
         "QComboBox:hover { border-color: #FFB232; }"
@@ -71,6 +75,7 @@ int main(int argc, char *argv[])
         "  margin: -4px 0; border-radius: 6px; }"
         "QSlider::sub-page:horizontal { background: #FFB232; border-radius: 2px; }"
         "QStatusBar { background: #111111; border-top: 1px solid #2a2a2a; }"
+        "QStatusBar::item { border: none; }"
     ));
 
     auto *backend = new QobuzBackend(&app);
