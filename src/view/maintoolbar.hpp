@@ -2,6 +2,7 @@
 
 #include "../backend/qobuzbackend.hpp"
 #include "../playqueue.hpp"
+#include "../playbackcontroller.hpp"
 #include "../util/albumqueuehelper.hpp"
 #include "../widget/volumebutton.hpp"
 #include "../widget/clickableslider.hpp"
@@ -22,7 +23,7 @@ class MainToolBar : public QToolBar
     Q_OBJECT
 
 public:
-    explicit MainToolBar(QobuzBackend *backend, PlayQueue *queue, QWidget *parent = nullptr);
+    explicit MainToolBar(QobuzBackend *backend, PlayQueue *queue, PlaybackController *controller, QWidget *parent = nullptr);
 
     void setPlaying(bool playing);
     void setCurrentTrack(const QJsonObject &track);
@@ -60,26 +61,17 @@ private slots:
     void onBackendStateChanged(const QString &state);
     void onTrackChanged(const QJsonObject &track);
     void onPositionChanged(quint64 position, quint64 duration);
-    void onTrackFinished();
-    void onTrackTransitioned();
     void onQueueChanged();
     void onShuffleToggled(bool checked);
     void onAutoplayToggled(bool checked);
-    void onDynamicSuggestionsLoaded(const QJsonObject &result);
 
     void fetchAlbumArt(const QString &url);
     void onAlbumArtReady(QNetworkReply *reply);
 
 private:
-    struct RecentTrackSeed {
-        qint64 trackId = 0;
-        qint64 artistId = 0;
-        qint64 genreId = 0;
-        qint64 labelId = 0;
-    };
-
-    QobuzBackend *m_backend = nullptr;
-    PlayQueue    *m_queue   = nullptr;
+    QobuzBackend       *m_backend    = nullptr;
+    PlayQueue          *m_queue      = nullptr;
+    PlaybackController *m_controller = nullptr;
 
     QLabel          *m_artLabel    = nullptr;
     QLabel          *m_trackLabel  = nullptr;
@@ -101,17 +93,12 @@ private:
     AlbumQueueHelper      *m_albumQueueHelper = nullptr;
     QString     m_currentArtUrl;
     QJsonObject m_currentTrack;
-    QVector<RecentTrackSeed> m_recentTracks;
     bool        m_playing = false;
     bool        m_seeking = false;
     bool        m_seekPending = false;
     quint64     m_pendingSeekTarget = 0;
     qint64      m_pendingSeekStartedMs = 0;
-    bool        m_fetchingAutoplay = false;
-    qint64      m_prefetchedTrackId = 0;
 
     QVector<QPair<qint64, QString>> m_userPlaylists;
     QSet<qint64> m_favTrackIds;
-
-    void requestAutoplaySuggestions();
 };

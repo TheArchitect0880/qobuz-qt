@@ -73,6 +73,17 @@ target_include_directories(qobuz-qt PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/rust/include"
 )
 
+# Queue regression tests (Qt Core only)
+include(CTest)
+add_executable(playqueue_test
+    tests/playqueue_test.cpp
+    src/playqueue.cpp
+    src/playqueue.hpp
+)
+target_include_directories(playqueue_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(playqueue_test PRIVATE Qt6::Core)
+add_test(NAME playqueue_test COMMAND playqueue_test)
+
 # Version / app definitions
 target_compile_definitions(qobuz-qt PRIVATE APP_VERSION="v${PROJECT_VERSION}")
 target_compile_definitions(qobuz-qt PRIVATE APP_NAME="${PROJECT_NAME}")

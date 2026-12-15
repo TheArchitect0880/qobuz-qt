@@ -9,14 +9,16 @@ use std::{
     collections::HashMap,
     ffi::{CStr, CString},
     os::raw::{c_char, c_int, c_void},
+    path::Path,
     sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc},
 };
 
 use api::{Format, QobuzClient};
 use download::{
     album_folder_path, build_audio_profile, build_tag_metadata, cover_art_url, download_artwork,
-    download_to_file, file_extension, max_disc_number, playlist_folder_path, tag_audio_file,
-    track_output_path, track_title, year_from_date, DownloadSettings, CANCELLED_ERROR,
+    download_qobuz_backup_to_file, download_to_file, file_extension, max_disc_number,
+    playlist_folder_path, tag_audio_file, track_output_path, track_title, year_from_date,
+    DownloadSettings, CANCELLED_ERROR,
 };
 use player::{Player, PlayerState};
 use tokio::runtime::Runtime;
@@ -68,21 +70,16 @@ pub const EV_DOWNLOAD_PROGRESS: c_int = 36;
 pub const EV_DOWNLOAD_FINISHED: c_int = 37;
 pub const EV_DOWNLOAD_FAILED: c_int = 38;
 pub const EV_DOWNLOAD_CANCELLED: c_int = 39;
+pub const EV_PLAYBACK_STARTED: c_int = 41;
+pub const EV_PLAYBACK_FINISHED: c_int = 42;
+pub const EV_PREFETCH_READY: c_int = 43;
+pub const EV_PREFETCH_FAILED: c_int = 44;
 
 // ---------- Callback ----------
 
 pub type EventCallback = unsafe extern "C" fn(*mut c_void, c_int, *const c_char);
 
 // ---------- Backend ----------
-
-struct PrefetchedTrack {
-    track_id: i64,
-    track: api::models::TrackDto,
-    url: String,
-    n_segments: u32,
-    encryption_key: Option<String>,
-    prefetch_data: Option<player::decoder::PrefetchData>,
-}
 
 struct BackendInner {
     client: Arc<Mutex<QobuzClient>>,
@@ -91,7 +88,7 @@ struct BackendInner {
     cb: EventCallback,
     ud: SendPtr,
     replaygain_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    prefetch: std::sync::Arc<tokio::sync::Mutex<Option<PrefetchedTrack>>>,
+    latest_play_request: std::sync::Arc<AtomicU64>,
     next_transfer_id: AtomicU64,
     download_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
 }
@@ -153,6 +150,30 @@ fn has_album_metadata(track: &api::models::TrackDto) -> bool {
             .as_ref()
             .and_then(|artist| artist.name.as_deref())
             .is_some_and(|artist| !artist.trim().is_empty())
+}
+
+async fn download_audio_with_backup<F>(
+    client: Arc<Mutex<QobuzClient>>,
+    track_id: i64,
+    format: Format,
+    direct_url: &str,
+    output: &Path,
+    cancel: &Arc<AtomicBool>,
+    mut on_progress: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    match download_to_file(direct_url, output, Some(cancel), &mut on_progress).await {
+        Ok(()) => Ok(()),
+        Err(direct_err) => {
+            eprintln!(
+                "[download] direct download failed after retry for track {track_id}: {direct_err}; trying backup flow"
+            );
+            let backup = client.lock().await.get_track_url(track_id, format).await?;
+            download_qobuz_backup_to_file(&backup, output, Some(cancel), on_progress).await
+        }
+    }
 }
 
 fn emit_download_started(
@@ -331,7 +352,7 @@ pub unsafe extern "C" fn qobuz_backend_new(
         Ok(c) => Arc::new(Mutex::new(c)),
         Err(_) => return std::ptr::null_mut(),
     };
-    let player = Player::new();
+    let player = Player::new(event_cb, SendPtr(userdata));
 
     Box::into_raw(Box::new(Backend(BackendInner {
         client,
@@ -340,7 +361,7 @@ pub unsafe extern "C" fn qobuz_backend_new(
         cb: event_cb,
         ud: SendPtr(userdata),
         replaygain_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        prefetch: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+        latest_play_request: std::sync::Arc::new(AtomicU64::new(0)),
         next_transfer_id: AtomicU64::new(1),
         download_cancels: Arc::new(Mutex::new(HashMap::new())),
     })))
@@ -531,6 +552,7 @@ pub unsafe extern "C" fn qobuz_backend_get_dynamic_suggestions(
     listened_track_ids_json: *const c_char,
     tracks_to_analyze_json: *const c_char,
     limit: u32,
+    request_id: u64,
 ) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
@@ -567,13 +589,30 @@ pub unsafe extern "C" fn qobuz_backend_get_dynamic_suggestions(
             .get_dynamic_suggestions(limit, listened, to_analyze)
             .await;
         match result {
-            Ok(r) => call_cb(
-                cb,
-                ud,
-                EV_DYNAMIC_SUGGEST_OK,
-                &serde_json::to_string(&r).unwrap_or_default(),
-            ),
-            Err(e) => call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
+            Ok(mut r) => {
+                if let Some(obj) = r.as_object_mut() {
+                    obj.insert(
+                        "_request_id".to_string(),
+                        serde_json::Value::from(request_id),
+                    );
+                } else {
+                    r = serde_json::json!({ "items": r, "_request_id": request_id });
+                }
+                call_cb(
+                    cb,
+                    ud,
+                    EV_DYNAMIC_SUGGEST_OK,
+                    &serde_json::to_string(&r).unwrap_or_default(),
+                );
+            }
+            Err(e) => {
+                call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
+                let empty = serde_json::json!({
+                    "items": [],
+                    "_request_id": request_id,
+                });
+                call_cb(cb, ud, EV_DYNAMIC_SUGGEST_OK, &empty.to_string());
+            }
         }
     });
 }
@@ -1096,6 +1135,7 @@ pub unsafe extern "C" fn qobuz_backend_play_track(
     ptr: *mut Backend,
     track_id: i64,
     format_id: i32,
+    request_id: u64,
 ) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
@@ -1103,65 +1143,64 @@ pub unsafe extern "C" fn qobuz_backend_play_track(
     let ud = inner.ud;
     let format = Format::from_id(format_id);
     let cmd_tx = inner.player.cmd_tx.clone();
-    let status = inner.player.status.clone();
-    let prefetch = inner.prefetch.clone();
     let rg_enabled = inner.replaygain_enabled.clone();
+    let latest_play = inner.latest_play_request.clone();
+    let prefetch_generation = inner.player.status.prefetch_generation.clone();
+
+    latest_play.store(request_id, std::sync::atomic::Ordering::SeqCst);
+    // A manual play supersedes any queued gapless transition.
+    prefetch_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    inner.player.cancel_prefetched();
 
     spawn(inner, async move {
-        let cached = {
-            let mut lock = prefetch.lock().await;
-            if lock
-                .as_ref()
-                .map(|p| p.track_id == track_id)
-                .unwrap_or(false)
-            {
-                lock.take()
-            } else {
-                None
+        let fail = |message: String| {
+            if latest_play.load(std::sync::atomic::Ordering::SeqCst) == request_id {
+                call_cb(
+                    cb,
+                    ud,
+                    EV_PLAYBACK_FINISHED,
+                    &serde_json::json!({
+                        "request_id": request_id,
+                        "track_id": track_id,
+                        "reason": "error",
+                        "error": message,
+                    })
+                    .to_string(),
+                );
             }
         };
 
-        // Extract prefetch_data to embed directly into TrackInfo
-        let (track, url, n_segments, encryption_key, prefetch_data) = if let Some(pf) = cached {
-            (
-                pf.track,
-                pf.url,
-                pf.n_segments,
-                pf.encryption_key,
-                pf.prefetch_data,
-            )
-        } else {
-            let track = match client.lock().await.get_track(track_id).await {
-                Ok(t) => t,
-                Err(e) => {
-                    call_cb(cb, ud, EV_TRACK_URL_ERR, &err_json(&e.to_string()));
-                    return;
-                }
-            };
-            let url_dto = match client.lock().await.get_track_url(track_id, format).await {
-                Ok(u) => u,
-                Err(e) => {
-                    call_cb(cb, ud, EV_TRACK_URL_ERR, &err_json(&e.to_string()));
-                    return;
-                }
-            };
-            let encryption_key = url_dto.key.clone();
-
-            let (url, n_segments) =
-                if let (Some(tmpl), Some(n)) = (url_dto.url_template, url_dto.n_segments) {
-                    (tmpl, n)
-                } else if let Some(u) = url_dto.url {
-                    (u, 0u32)
-                } else {
-                    call_cb(cb, ud, EV_TRACK_URL_ERR, &err_json("no stream URL"));
-                    return;
-                };
-            (track, url, n_segments, encryption_key, None)
+        let track = match client.lock().await.get_track(track_id).await {
+            Ok(t) => t,
+            Err(e) => {
+                fail(e.to_string());
+                return;
+            }
         };
-
-        if let Ok(j) = serde_json::to_string(&track) {
-            call_cb(cb, ud, EV_TRACK_CHANGED, &j);
+        if latest_play.load(std::sync::atomic::Ordering::SeqCst) != request_id {
+            return;
         }
+        let url_dto = match client.lock().await.get_track_url(track_id, format).await {
+            Ok(u) => u,
+            Err(e) => {
+                fail(e.to_string());
+                return;
+            }
+        };
+        if latest_play.load(std::sync::atomic::Ordering::SeqCst) != request_id {
+            return;
+        }
+        let encryption_key = url_dto.key.clone();
+
+        let (url, n_segments) =
+            if let (Some(tmpl), Some(n)) = (url_dto.url_template, url_dto.n_segments) {
+                (tmpl, n)
+            } else if let Some(u) = url_dto.url {
+                (u, 0u32)
+            } else {
+                fail("no stream URL".to_string());
+                return;
+            };
 
         let replaygain_db = if rg_enabled.load(std::sync::atomic::Ordering::Relaxed) {
             track
@@ -1172,24 +1211,31 @@ pub unsafe extern "C" fn qobuz_backend_play_track(
             None
         };
 
-        *status.current_track.lock().unwrap() = Some(track.clone());
-        if let Some(dur) = track.duration {
-            status
-                .duration_secs
-                .store(dur as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-
         let _ = cmd_tx.send(player::PlayerCommand::Play(player::TrackInfo {
+            request_id,
+            prefetch_generation: 0,
             track,
             url,
             n_segments,
             encryption_key,
             replaygain_db,
-            prefetch_data,
+            prefetch_data: None,
         }));
-
-        call_cb(cb, ud, EV_STATE_CHANGED, r#"{"state":"playing"}"#);
     });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_cancel_playback_request(
+    ptr: *mut Backend,
+    request_id: u64,
+) {
+    let inner = &(*ptr).0;
+    let _ = inner.latest_play_request.compare_exchange(
+        request_id,
+        0,
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+    );
 }
 
 #[no_mangle]
@@ -1219,6 +1265,12 @@ pub unsafe extern "C" fn qobuz_backend_resume(ptr: *mut Backend) {
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_stop(ptr: *mut Backend) {
     let inner = &(*ptr).0;
+    inner
+        .player
+        .status
+        .prefetch_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    inner.player.cancel_prefetched();
     inner.player.stop();
     call_cb(inner.cb, inner.ud, EV_STATE_CHANGED, r#"{"state":"idle"}"#);
 }
@@ -1274,20 +1326,14 @@ pub unsafe extern "C" fn qobuz_backend_take_track_finished(ptr: *mut Backend) ->
 
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_take_track_transitioned(ptr: *mut Backend) -> c_int {
-    let inner = &(*ptr).0;
-    let transitioned = inner
+    let transitioned = (*ptr)
+        .0
         .player
         .status
         .track_transitioned
         .swap(false, std::sync::atomic::Ordering::SeqCst);
 
     if transitioned {
-        // Emit track changed so the Qt UI and Scrobbler automatically pick up the new song
-        if let Some(track) = inner.player.status.current_track.lock().unwrap().as_ref() {
-            if let Ok(j) = serde_json::to_string(track) {
-                call_cb(inner.cb, inner.ud, EV_TRACK_CHANGED, &j);
-            }
-        }
         1
     } else {
         0
@@ -1315,26 +1361,71 @@ pub unsafe extern "C" fn qobuz_backend_set_gapless(ptr: *mut Backend, enabled: b
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_cancel_prefetch(ptr: *mut Backend) {
+    let inner = &(*ptr).0;
+    inner
+        .player
+        .status
+        .prefetch_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    inner.player.cancel_prefetched();
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_prefetch_track(
     ptr: *mut Backend,
     track_id: i64,
     format_id: i32,
+    request_id: u64,
 ) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
     let format = Format::from_id(format_id);
     let cmd_tx = inner.player.cmd_tx.clone();
     let rg_enabled = inner.replaygain_enabled.clone();
+    let prefetch_generation = inner.player.status.prefetch_generation.clone();
+    let generation = prefetch_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    inner.player.cancel_prefetched();
 
+    let cb = inner.cb;
+    let ud = inner.ud;
     spawn(inner, async move {
+        let fail = |message: &str| {
+            if prefetch_generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
+                call_cb(
+                    cb,
+                    ud,
+                    EV_PREFETCH_FAILED,
+                    &serde_json::json!({
+                        "request_id": request_id,
+                        "track_id": track_id,
+                        "error": message,
+                    })
+                    .to_string(),
+                );
+            }
+        };
+
         let track = match client.lock().await.get_track(track_id).await {
             Ok(t) => t,
-            Err(_) => return,
+            Err(e) => {
+                fail(&e.to_string());
+                return;
+            }
         };
+        if prefetch_generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            return;
+        }
         let url_dto = match client.lock().await.get_track_url(track_id, format).await {
             Ok(u) => u,
-            Err(_) => return,
+            Err(e) => {
+                fail(&e.to_string());
+                return;
+            }
         };
+        if prefetch_generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            return;
+        }
         let encryption_key = url_dto.key.clone();
         let (url, n_segments) =
             if let (Some(tmpl), Some(n)) = (url_dto.url_template, url_dto.n_segments) {
@@ -1342,10 +1433,10 @@ pub unsafe extern "C" fn qobuz_backend_prefetch_track(
             } else if let Some(u) = url_dto.url {
                 (u, 0u32)
             } else {
+                fail("no stream URL");
                 return;
             };
 
-        // KICKSTART DOWNLOADING IMMEDIATELY
         let prefetch_data = if n_segments > 0 {
             Some(player::decoder::start_prefetch(
                 url.clone(),
@@ -1356,6 +1447,12 @@ pub unsafe extern "C" fn qobuz_backend_prefetch_track(
         } else {
             None
         };
+        if prefetch_generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            if let Some(pd) = prefetch_data.as_ref() {
+                pd.cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return;
+        }
 
         let replaygain_db = if rg_enabled.load(std::sync::atomic::Ordering::Relaxed) {
             track
@@ -1367,6 +1464,8 @@ pub unsafe extern "C" fn qobuz_backend_prefetch_track(
         };
 
         let _ = cmd_tx.send(player::PlayerCommand::QueueNext(player::TrackInfo {
+            request_id,
+            prefetch_generation: generation,
             track,
             url,
             n_segments,
@@ -1374,6 +1473,20 @@ pub unsafe extern "C" fn qobuz_backend_prefetch_track(
             replaygain_db,
             prefetch_data,
         }));
+        if prefetch_generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            let _ = cmd_tx.send(player::PlayerCommand::CancelPrefetched);
+            return;
+        }
+        call_cb(
+            cb,
+            ud,
+            EV_PREFETCH_READY,
+            &serde_json::json!({
+                "request_id": request_id,
+                "track_id": track_id,
+            })
+            .to_string(),
+        );
     });
 }
 
@@ -1669,22 +1782,30 @@ pub unsafe extern "C" fn qobuz_backend_download_track(
             };
 
             let stream_url = download.url.ok_or_else(|| anyhow::anyhow!("download URL missing"))?;
-            download_to_file(&stream_url, &out_path, Some(&cancel), |downloaded, total| {
-                emit_download_progress(
-                    cb,
-                    ud,
-                    "track",
-                    &track_id.to_string(),
-                    transfer_id,
-                    1,
-                    1,
-                    track_id,
-                    &title,
-                    downloaded,
-                    total,
-                    0,
-                );
-            })
+            download_audio_with_backup(
+                client.clone(),
+                track_id,
+                format,
+                &stream_url,
+                &out_path,
+                &cancel,
+                |downloaded, total| {
+                    emit_download_progress(
+                        cb,
+                        ud,
+                        "track",
+                        &track_id.to_string(),
+                        transfer_id,
+                        1,
+                        1,
+                        track_id,
+                        &title,
+                        downloaded,
+                        total,
+                        0,
+                    );
+                },
+            )
             .await?;
 
             let tag_meta = build_tag_metadata(&settings, &track, &title, 1, 1, None, None);
@@ -1828,22 +1949,30 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
                         None,
                     );
                     let stream_url = download.url.ok_or_else(|| anyhow::anyhow!("download URL missing"))?;
-                    download_to_file(&stream_url, &out_path, Some(&cancel), |downloaded, total| {
-                        emit_download_progress(
-                            cb,
-                            ud,
-                            "album",
-                            &album_id,
-                            transfer_id,
-                            index + 1,
-                            total_tracks,
-                            metadata_track.id,
-                            &title,
-                            downloaded,
-                            total,
-                            failed_tracks,
-                        );
-                    })
+                    download_audio_with_backup(
+                        client.clone(),
+                        metadata_track.id,
+                        format,
+                        &stream_url,
+                        &out_path,
+                        &cancel,
+                        |downloaded, total| {
+                            emit_download_progress(
+                                cb,
+                                ud,
+                                "album",
+                                &album_id,
+                                transfer_id,
+                                index + 1,
+                                total_tracks,
+                                metadata_track.id,
+                                &title,
+                                downloaded,
+                                total,
+                                failed_tracks,
+                            );
+                        },
+                    )
                     .await?;
                     let tag_meta = build_tag_metadata(
                         &settings,
@@ -1994,22 +2123,30 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
                         None
                     };
                     let stream_url = download.url.ok_or_else(|| anyhow::anyhow!("download URL missing"))?;
-                    download_to_file(&stream_url, &out_path, Some(&cancel), |downloaded, total| {
-                        emit_download_progress(
-                            cb,
-                            ud,
-                            "playlist",
-                            &playlist_id.to_string(),
-                            transfer_id,
-                            index + 1,
-                            total_tracks,
-                            metadata_track.id,
-                            &title,
-                            downloaded,
-                            total,
-                            failed_tracks,
-                        );
-                    })
+                    download_audio_with_backup(
+                        client.clone(),
+                        metadata_track.id,
+                        format,
+                        &stream_url,
+                        &out_path,
+                        &cancel,
+                        |downloaded, total| {
+                            emit_download_progress(
+                                cb,
+                                ud,
+                                "playlist",
+                                &playlist_id.to_string(),
+                                transfer_id,
+                                index + 1,
+                                total_tracks,
+                                metadata_track.id,
+                                &title,
+                                downloaded,
+                                total,
+                                failed_tracks,
+                            );
+                        },
+                    )
                     .await?;
                     let tag_meta = build_tag_metadata(
                         &settings,

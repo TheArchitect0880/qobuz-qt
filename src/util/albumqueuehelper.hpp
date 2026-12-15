@@ -25,6 +25,11 @@ public:
                 id = QString::number(static_cast<qint64>(album["id"].toDouble()));
             if (id != m_pendingId) return;
 
+            if (m_pendingContextGeneration != m_queue->contextGeneration()) {
+                m_pendingId.clear();
+                return;
+            }
+
             const QJsonArray tracks = album["tracks"].toObject()["items"].toArray();
             if (m_pendingAction == PlayNext) {
                 for (int i = tracks.size() - 1; i >= 0; --i) {
@@ -47,6 +52,7 @@ public:
     {
         m_pendingId = albumId;
         m_pendingAction = action;
+        m_pendingContextGeneration = m_queue->contextGeneration();
         m_backend->getAlbum(albumId);
     }
 
@@ -55,4 +61,5 @@ private:
     PlayQueue *m_queue;
     QString m_pendingId;
     Action m_pendingAction = AddToQueue;
+    quint64 m_pendingContextGeneration = 0;
 };

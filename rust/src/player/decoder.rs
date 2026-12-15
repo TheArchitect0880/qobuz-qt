@@ -21,7 +21,7 @@ use symphonia::core::{
     units::Time,
 };
 
-use super::{output::AudioOutput, PlayerCommand, PlayerStatus, TrackInfo};
+use super::{output::AudioOutput, PlaybackEnd, PlayerCommand, PlayerStatus, TrackInfo};
 
 // ── Bounded Segmented streaming infrastructure ───────────────────────────────
 
@@ -33,11 +33,6 @@ pub struct PrefetchData {
     pub is_flac_flag: Arc<AtomicBool>,
     pub cancel: Arc<AtomicBool>,
     pub initial_skip_secs: f64,
-}
-
-pub enum NextAction {
-    Play(TrackInfo),
-    Transition(TrackInfo),
 }
 
 pub struct SharedBuf {
@@ -408,11 +403,12 @@ pub fn start_prefetch(
 
 pub fn play_track_inline(
     info: TrackInfo,
+    sink: &super::EventSink,
     status: &PlayerStatus,
     paused: &Arc<AtomicBool>,
     audio_output: &mut Option<AudioOutput>,
     cmd_rx: &std::sync::mpsc::Receiver<PlayerCommand>,
-) -> Result<Option<NextAction>> {
+) -> Result<PlaybackEnd> {
     eprintln!(
         "[decoder] play_track_inline: n_segments={}, encrypted={}, url={}",
         info.n_segments,
@@ -421,21 +417,34 @@ pub fn play_track_inline(
     );
 
     if info.n_segments > 0 {
-        play_segmented(info, status, paused, audio_output, cmd_rx)
+        play_segmented(info, sink, status, paused, audio_output, cmd_rx)
     } else {
-        play_plain(info, status, paused, audio_output, cmd_rx)
+        play_plain(info, sink, status, paused, audio_output, cmd_rx)
     }
 }
 
 // ── Segmented (qbz-1 FLAC/AAC) playback ─────────────────────────────────────────
 
+fn cancel_track_prefetch(info: &mut TrackInfo) {
+    if let Some(pd) = info.prefetch_data.take() {
+        pd.cancel.store(true, Ordering::Release);
+    }
+}
+
+fn cancel_optional_prefetch(next: &mut Option<TrackInfo>) {
+    if let Some(mut info) = next.take() {
+        cancel_track_prefetch(&mut info);
+    }
+}
+
 fn play_segmented(
     mut info: TrackInfo,
+    sink: &super::EventSink,
     status: &PlayerStatus,
     paused: &Arc<AtomicBool>,
     audio_output: &mut Option<AudioOutput>,
     cmd_rx: &std::sync::mpsc::Receiver<PlayerCommand>,
-) -> Result<Option<NextAction>> {
+) -> Result<PlaybackEnd> {
     // Qobuz explicitly chunks into 10-second segments, with the last segment being the remainder.
     // (Averaging duration/n_segments incorrectly calculates ~9.7s, leading to EOF skipping when seeking near the end)
     let segment_duration_secs: f64 = 10.0;
@@ -447,7 +456,10 @@ fn play_segmented(
     let mut start_segment: usize = 1;
     let mut skip_samples: u64 = 0;
     let mut stopped = false;
-    let mut prefetched_next: Option<NextAction> = None;
+    let mut started = false;
+    let mut interrupted: Option<TrackInfo> = None;
+    let mut prefetched_next: Option<TrackInfo> = None;
+    let mut hard_error: Option<String> = None;
 
     // Use the passed-in prefetch buffer if available!
     let mut current_prefetch = info.prefetch_data.take();
@@ -482,7 +494,7 @@ fn play_segmented(
         buf.wait_init(&cancel);
 
         if cancel.load(Ordering::Acquire) {
-            if stopped || prefetched_next.is_some() {
+            if stopped || interrupted.is_some() || hard_error.is_some() {
                 break 'restart;
             }
             continue 'restart;
@@ -511,6 +523,7 @@ fn play_segmented(
             Err(e) => {
                 eprintln!("[seg] probe failed: {e}");
                 cancel.store(true, Ordering::Release);
+                hard_error = Some(format!("probe failed: {e}"));
                 break 'restart;
             }
         };
@@ -524,6 +537,7 @@ fn play_segmented(
             Some(t) => t.clone(),
             None => {
                 cancel.store(true, Ordering::Release);
+                hard_error = Some("no decodable track in stream".to_string());
                 break 'restart;
             }
         };
@@ -539,6 +553,7 @@ fn play_segmented(
             Err(e) => {
                 eprintln!("[seg] decoder init failed: {e}");
                 cancel.store(true, Ordering::Release);
+                hard_error = Some(format!("decoder init failed: {e}"));
                 break 'restart;
             }
         };
@@ -554,11 +569,16 @@ fn play_segmented(
                 Err(e) => {
                     eprintln!("[seg] audio open failed: {e}");
                     cancel.store(true, Ordering::Release);
+                    hard_error = Some(format!("audio open failed: {e}"));
                     break 'restart;
                 }
             }
         }
         let ao = audio_output.as_mut().unwrap();
+        if !started {
+            sink.emit_started(&info);
+            started = true;
+        }
 
         let mut samples_to_skip = skip_samples * channels as u64;
         let segment_offset_secs =
@@ -587,21 +607,31 @@ fn play_segmented(
                         }
                         Ok(PlayerCommand::Stop) => {
                             paused.store(false, Ordering::SeqCst);
-                            *status.state.lock().unwrap() = super::PlayerState::Idle;
-                            *status.current_track.lock().unwrap() = None;
-                            status.position_secs.store(0, Ordering::Relaxed);
-                            status.duration_secs.store(0, Ordering::Relaxed);
                             stopped = true;
                             cancel.store(true, Ordering::Release);
                             break 'decode;
                         }
                         Ok(PlayerCommand::Play(new_info)) => {
-                            prefetched_next = Some(NextAction::Play(new_info));
+                            interrupted = Some(new_info);
                             cancel.store(true, Ordering::Release);
                             break 'decode;
                         }
-                        Ok(PlayerCommand::QueueNext(new_info)) => {
-                            prefetched_next = Some(NextAction::Transition(new_info));
+                        Ok(PlayerCommand::QueueNext(mut new_info)) => {
+                            if new_info.prefetch_generation
+                                == status.prefetch_generation.load(Ordering::Acquire)
+                            {
+                                if let Some(mut old) = prefetched_next.take() {
+                                    cancel_track_prefetch(&mut old);
+                                }
+                                prefetched_next = Some(new_info);
+                            } else {
+                                cancel_track_prefetch(&mut new_info);
+                            }
+                        }
+                        Ok(PlayerCommand::CancelPrefetched) => {
+                            if let Some(mut old) = prefetched_next.take() {
+                                cancel_track_prefetch(&mut old);
+                            }
                         }
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -655,7 +685,7 @@ fn play_segmented(
                 Err(SymphoniaError::IoError(e))
                     if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
-                    break 'decode; // Natural EOF! Return prefetched track instantly
+                    break 'decode; // Natural EOF
                 }
                 Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
                     break 'decode;
@@ -666,7 +696,9 @@ fn play_segmented(
                 }
                 Err(e) => {
                     eprintln!("[seg] format error: {e}");
-                    break 'decode;
+                    cancel.store(true, Ordering::Release);
+                    hard_error = Some(format!("format error: {e}"));
+                    break 'restart;
                 }
             };
 
@@ -676,7 +708,11 @@ fn play_segmented(
 
             let decoded = match decoder.decode(&packet) {
                 Ok(d) => d,
-                Err(SymphoniaError::IoError(_)) => break 'decode,
+                Err(SymphoniaError::IoError(e)) => {
+                    cancel.store(true, Ordering::Release);
+                    hard_error = Some(format!("decode error: {e}"));
+                    break 'decode;
+                }
                 Err(_) => continue,
             };
 
@@ -711,7 +747,7 @@ fn play_segmented(
             }
         } // end 'decode
 
-        if stopped {
+        if stopped || interrupted.is_some() || hard_error.is_some() {
             break 'restart;
         }
 
@@ -720,21 +756,30 @@ fn play_segmented(
             break 'restart;
         }
 
-        // If we cancelled because of a hard Play() command, break immediately.
-        if let Some(NextAction::Play(_)) = prefetched_next {
-            break 'restart;
-        }
-
-        // Otherwise, we cancelled because of a Seek!
-        // We just continue decoding the current track. Any NextAction::Transition remains queued safely!
+        // Otherwise, we cancelled because of a Seek.
         continue 'restart;
     } // end 'restart
 
     if stopped {
+        cancel_optional_prefetch(&mut prefetched_next);
         *audio_output = None;
+        return Ok(PlaybackEnd::Stopped);
     }
-
-    Ok(prefetched_next)
+    if let Some(next) = interrupted {
+        cancel_optional_prefetch(&mut prefetched_next);
+        return Ok(PlaybackEnd::Interrupted(next));
+    }
+    if let Some(error) = hard_error {
+        cancel_optional_prefetch(&mut prefetched_next);
+        return Err(anyhow::anyhow!(error));
+    }
+    if let Some(mut next) = prefetched_next.take() {
+        if next.prefetch_generation == status.prefetch_generation.load(Ordering::Acquire) {
+            return Ok(PlaybackEnd::Transition(next));
+        }
+        cancel_track_prefetch(&mut next);
+    }
+    Ok(PlaybackEnd::Eof)
 }
 
 // ── Plain HTTP streaming source (non-segmented tracks) ───────────────────────
@@ -902,11 +947,12 @@ impl MediaSource for HttpStreamSource {
 
 fn play_plain(
     info: TrackInfo,
+    sink: &super::EventSink,
     status: &PlayerStatus,
     paused: &Arc<AtomicBool>,
     audio_output: &mut Option<AudioOutput>,
     cmd_rx: &std::sync::mpsc::Receiver<PlayerCommand>,
-) -> Result<Option<NextAction>> {
+) -> Result<PlaybackEnd> {
     eprintln!("[decoder] using plain URL streaming");
     let (response, content_length) = {
         let mut last_err = String::new();
@@ -951,7 +997,7 @@ fn play_plain(
         .tracks()
         .iter()
         .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)
-        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("no decodable track in stream"))?
         .clone();
 
     let track_id = track.id;
@@ -960,7 +1006,7 @@ fn play_plain(
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
-        .unwrap();
+        .map_err(|e| anyhow::anyhow!("decoder init failed: {e}"))?;
 
     if let Some(ao) = audio_output.as_ref() {
         if ao.sample_rate != sample_rate || ao.channels != channels {
@@ -971,10 +1017,12 @@ fn play_plain(
         *audio_output = Some(AudioOutput::try_open(sample_rate, channels)?);
     }
     let ao = audio_output.as_mut().unwrap();
+    sink.emit_started(&info);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let mut stopped = false;
-    let mut prefetched_next: Option<NextAction> = None;
+    let mut interrupted: Option<TrackInfo> = None;
+    let mut prefetched_next: Option<TrackInfo> = None;
 
     'decode: loop {
         loop {
@@ -990,22 +1038,32 @@ fn play_plain(
                     }
                     Ok(PlayerCommand::Stop) => {
                         paused.store(false, Ordering::SeqCst);
-                        *status.state.lock().unwrap() = super::PlayerState::Idle;
-                        *status.current_track.lock().unwrap() = None;
-                        status.position_secs.store(0, Ordering::Relaxed);
-                        status.duration_secs.store(0, Ordering::Relaxed);
                         stopped = true;
                         stop_flag.store(true, Ordering::SeqCst);
                         break 'decode;
                     }
                     Ok(PlayerCommand::Play(info)) => {
                         paused.store(false, Ordering::SeqCst);
-                        prefetched_next = Some(NextAction::Play(info));
+                        interrupted = Some(info);
                         stop_flag.store(true, Ordering::SeqCst);
                         break 'decode;
                     }
-                    Ok(PlayerCommand::QueueNext(info)) => {
-                        prefetched_next = Some(NextAction::Transition(info));
+                    Ok(PlayerCommand::QueueNext(mut next_info)) => {
+                        if next_info.prefetch_generation
+                            == status.prefetch_generation.load(Ordering::Acquire)
+                        {
+                            if let Some(mut old) = prefetched_next.take() {
+                                cancel_track_prefetch(&mut old);
+                            }
+                            prefetched_next = Some(next_info);
+                        } else {
+                            cancel_track_prefetch(&mut next_info);
+                        }
+                    }
+                    Ok(PlayerCommand::CancelPrefetched) => {
+                        if let Some(mut old) = prefetched_next.take() {
+                            cancel_track_prefetch(&mut old);
+                        }
                     }
                     Ok(PlayerCommand::SetVolume(v)) => {
                         status.volume.store(v, Ordering::Relaxed);
@@ -1013,12 +1071,13 @@ fn play_plain(
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(_) => {
                         stopped = true;
+                        stop_flag.store(true, Ordering::SeqCst);
                         break 'decode;
                     }
                 }
             }
 
-            if stopped {
+            if stopped || interrupted.is_some() {
                 break 'decode;
             }
 
@@ -1071,7 +1130,19 @@ fn play_plain(
     }
 
     if stopped {
+        cancel_optional_prefetch(&mut prefetched_next);
         *audio_output = None;
+        return Ok(PlaybackEnd::Stopped);
     }
-    Ok(prefetched_next)
+    if let Some(next) = interrupted {
+        cancel_optional_prefetch(&mut prefetched_next);
+        return Ok(PlaybackEnd::Interrupted(next));
+    }
+    if let Some(mut next) = prefetched_next.take() {
+        if next.prefetch_generation == status.prefetch_generation.load(Ordering::Acquire) {
+            return Ok(PlaybackEnd::Transition(next));
+        }
+        cancel_track_prefetch(&mut next);
+    }
+    Ok(PlaybackEnd::Eof)
 }

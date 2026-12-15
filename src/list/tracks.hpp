@@ -65,9 +65,14 @@ namespace List
         bool            m_playlistLoadingMore = false;
         bool            m_pendingPlayAll = false;
         bool            m_pendingPlayAllShuffle = false;
+        bool            m_applyingPendingPlay = false;
+        int             m_pendingPlayRow = 0;
+        qint64          m_pendingPlayTrackId = 0;
+        quint64         m_pendingContextGeneration = 0;
         QVector<QPair<qint64, QString>> m_userPlaylists;
 
         void maybeLoadMorePlaylistTracks();
+        void clearPendingPlay();
 
         void onDoubleClicked(const QModelIndex &index);
         void onContextMenu(const QPoint &pos);

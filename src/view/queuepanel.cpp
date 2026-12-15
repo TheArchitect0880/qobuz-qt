@@ -9,7 +9,7 @@
 #include <QStyledItemDelegate>
 #include <QApplication>
 
-static constexpr int UpcomingIndexRole = Qt::UserRole + 1;
+static constexpr int EntryUidRole      = Qt::UserRole + 1;
 static constexpr int IsPlayNextRole    = Qt::UserRole + 2;
 static constexpr int ArtistRole        = Qt::UserRole + 3;
 static constexpr int DurationRole      = Qt::UserRole + 4;
@@ -168,14 +168,13 @@ void QueuePanel::refresh()
 
     m_list->clear();
 
-    const QVector<QJsonObject> upcoming = m_queue->upcomingTracks();
-    const int playNextCount = m_queue->playNextCount();
+    const QVector<QueueEntry> upcoming = m_queue->upcomingEntries();
 
     m_clearBtn->setEnabled(!upcoming.isEmpty());
 
     int totalDuration = 0;
-    for (int i = 0; i < upcoming.size(); ++i) {
-        const QJsonObject &t = upcoming.at(i);
+    for (const QueueEntry &entry : upcoming) {
+        const QJsonObject &t = entry.track;
         const QString base    = t["title"].toString();
         const QString ver     = t["version"].toString().trimmed();
         const QString title   = ver.isEmpty() ? base : base + QStringLiteral(" (") + ver + QLatin1Char(')');
@@ -186,8 +185,8 @@ void QueuePanel::refresh()
         totalDuration += duration;
 
         auto *item = new QListWidgetItem(title, m_list);
-        item->setData(UpcomingIndexRole, i);
-        item->setData(IsPlayNextRole, i < playNextCount);
+        item->setData(EntryUidRole, QVariant::fromValue(entry.uid));
+        item->setData(IsPlayNextRole, entry.playNext);
         item->setData(ArtistRole, artist);
         item->setData(DurationRole, duration);
         item->setData(TrackJsonRole, QVariant::fromValue(t));
@@ -211,30 +210,27 @@ void QueuePanel::refresh()
 
 void QueuePanel::onItemDoubleClicked(QListWidgetItem *item)
 {
-    const int idx = item->data(UpcomingIndexRole).toInt();
-    const QJsonObject track = m_queue->skipToUpcoming(idx);
-    if (track.isEmpty()) return;
-    const qint64 id = static_cast<qint64>(track["id"].toDouble());
-    emit skipToTrackRequested(id);
+    const quint64 uid = item->data(EntryUidRole).toULongLong();
+    if (uid > 0)
+        emit playEntryRequested(uid);
 }
 
 void QueuePanel::onRowsMoved()
 {
     if (m_refreshing) return;
 
-    const QVector<QJsonObject> currentUpcoming = m_queue->upcomingTracks();
-    QVector<QJsonObject> newOrder;
+    QVector<quint64> newOrder;
     newOrder.reserve(m_list->count());
     for (int i = 0; i < m_list->count(); ++i) {
-        const int prevIndex = m_list->item(i)->data(UpcomingIndexRole).toInt();
-        if (prevIndex >= 0 && prevIndex < currentUpcoming.size())
-            newOrder.append(currentUpcoming.at(prevIndex));
+        const quint64 uid = m_list->item(i)->data(EntryUidRole).toULongLong();
+        if (uid > 0)
+            newOrder.append(uid);
     }
 
     m_refreshing = true;
     m_queue->setUpcomingOrder(newOrder);
     m_refreshing = false;
-    refresh(); // update UpcomingIndexRole values after reorder
+    refresh();
 }
 
 void QueuePanel::onContextMenu(const QPoint &pos)
@@ -242,7 +238,7 @@ void QueuePanel::onContextMenu(const QPoint &pos)
     auto *item = m_list->itemAt(pos);
     if (!item) return;
 
-    const int idx = item->data(UpcomingIndexRole).toInt();
+    const quint64 uid = item->data(EntryUidRole).toULongLong();
     const QJsonObject trackJson = item->data(TrackJsonRole).toJsonObject();
     const qint64 trackId = static_cast<qint64>(trackJson["id"].toDouble());
 
@@ -250,18 +246,16 @@ void QueuePanel::onContextMenu(const QPoint &pos)
 
     // Play now
     auto *playNow = menu.addAction(QIcon(":/res/icons/media-playback-start.svg"), tr("Play now"));
-    connect(playNow, &QAction::triggered, this, [this, idx] {
-        const QJsonObject track = m_queue->skipToUpcoming(idx);
-        if (track.isEmpty()) return;
-        const qint64 id = static_cast<qint64>(track["id"].toDouble());
-        emit skipToTrackRequested(id);
+    connect(playNow, &QAction::triggered, this, [this, uid] {
+        if (uid > 0)
+            emit playEntryRequested(uid);
     });
 
     // Queue management
     auto *removeAct = menu.addAction(QIcon(":/res/icons/list-remove.svg"), tr("Remove from queue"));
     auto *toTopAct  = menu.addAction(QIcon(":/res/icons/go-up.svg"),      tr("Move to top (play next)"));
-    connect(removeAct, &QAction::triggered, this, [this, idx] { m_queue->removeUpcoming(idx); });
-    connect(toTopAct,  &QAction::triggered, this, [this, idx] { m_queue->moveUpcomingToTop(idx); });
+    connect(removeAct, &QAction::triggered, this, [this, uid] { m_queue->removeUpcoming(uid); });
+    connect(toTopAct,  &QAction::triggered, this, [this, uid] { m_queue->moveUpcomingToTop(uid); });
 
     if (trackId <= 0) {
         menu.exec(m_list->viewport()->mapToGlobal(pos));

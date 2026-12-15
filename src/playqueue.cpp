@@ -5,15 +5,42 @@
 
 PlayQueue::PlayQueue(QObject *parent) : QObject(parent) {}
 
-void PlayQueue::setContext(const QJsonArray &tracks, int startIndex)
+int PlayQueue::upcomingStart() const
 {
-    m_queue.clear();
-    m_playNext.clear();
+    if (m_index >= 0)
+        return qMin(m_index + 1, m_queue.size());
+    return qBound(0, m_startIndex, m_queue.size());
+}
 
-    // Only queue streamable tracks; find the filtered index for startIndex
+int PlayQueue::indexOfEntry(quint64 entryUid) const
+{
+    if (entryUid == 0)
+        return -1;
+    for (int i = 0; i < m_queue.size(); ++i)
+        if (m_queue.at(i).uid == entryUid)
+            return i;
+    return -1;
+}
+
+QueueEntry PlayQueue::makeEntry(const QJsonObject &track, bool playNext)
+{
+    QueueEntry entry;
+    entry.uid = m_nextUid++;
+    entry.track = track;
+    entry.playNext = playNext;
+    return entry;
+}
+
+quint64 PlayQueue::setContext(const QJsonArray &tracks, int startIndex)
+{
+    ++m_contextGeneration;
+    m_queue.clear();
+    m_index = -1;
+    m_startIndex = 0;
+
     int filteredStart = 0;
-    int filteredIdx   = 0;
-    bool found        = false;
+    int filteredIdx = 0;
+    bool found = false;
     for (int orig = 0; orig < tracks.size(); ++orig) {
         const QJsonObject t = tracks[orig].toObject();
         if (!t["streamable"].toBool(true))
@@ -22,31 +49,52 @@ void PlayQueue::setContext(const QJsonArray &tracks, int startIndex)
             filteredStart = filteredIdx;
             found = true;
         }
-        m_queue.append(t);
+        m_queue.append(makeEntry(t));
         ++filteredIdx;
     }
-    m_index = qBound(0, filteredStart, qMax(0, m_queue.size() - 1));
 
-    if (m_shuffle)
-        shuffleQueue(m_index);
+    if (m_queue.isEmpty()) {
+        emit queueChanged();
+        return 0;
+    }
+
+    if (!found)
+        filteredStart = m_queue.size() - 1;
+    m_startIndex = qBound(0, filteredStart, m_queue.size() - 1);
+
+    // With global shuffle enabled, keep the explicitly chosen start track first
+    // and shuffle only the remainder after it.
+    if (m_shuffle) {
+        static thread_local std::mt19937 rng{std::random_device{}()};
+        const int begin = m_startIndex + 1;
+        if (begin < m_queue.size())
+            std::shuffle(m_queue.begin() + begin, m_queue.end(), rng);
+    }
 
     emit queueChanged();
+    return m_queue.at(m_startIndex).uid;
 }
 
 void PlayQueue::reorderContext(const QJsonArray &tracks, qint64 currentId)
 {
-    m_queue.clear();
+    QVector<QueueEntry> rebuilt;
+    rebuilt.reserve(tracks.size());
     for (const auto &v : tracks) {
         const QJsonObject t = v.toObject();
         if (t["streamable"].toBool(true))
-            m_queue.append(t);
+            rebuilt.append(makeEntry(t));
     }
+    m_queue = rebuilt;
+    m_index = -1;
+    m_startIndex = 0;
 
-    m_index = 0;
-    for (int i = 0; i < m_queue.size(); ++i) {
-        if (static_cast<qint64>(m_queue[i]["id"].toDouble()) == currentId) {
-            m_index = i;
-            break;
+    if (!m_queue.isEmpty()) {
+        for (int i = 0; i < m_queue.size(); ++i) {
+            if (static_cast<qint64>(m_queue.at(i).track["id"].toDouble()) == currentId) {
+                m_index = i;
+                m_startIndex = i;
+                break;
+            }
         }
     }
     emit queueChanged();
@@ -54,22 +102,30 @@ void PlayQueue::reorderContext(const QJsonArray &tracks, qint64 currentId)
 
 void PlayQueue::clearUpcoming()
 {
-    m_playNext.clear();
-    if (m_index < m_queue.size())
-        m_queue.resize(m_index + 1); // keep up to and including current
+    if (m_index >= 0) {
+        if (m_index + 1 < m_queue.size())
+            m_queue.resize(m_index + 1);
+    } else {
+        // Nothing is current yet: drop the pending start and everything after
+        // it. Entries before m_startIndex are context history only; treating
+        // them as upcoming would resurface tracks the user never played.
+        if (m_startIndex < m_queue.size())
+            m_queue.resize(m_startIndex);
+        m_startIndex = m_queue.size();
+    }
     emit queueChanged();
 }
 
-void PlayQueue::removeUpcoming(int upcomingIndex)
+void PlayQueue::removeUpcoming(quint64 entryUid)
 {
-    if (upcomingIndex < 0) return;
-    if (upcomingIndex < m_playNext.size()) {
-        m_playNext.removeAt(upcomingIndex);
-    } else {
-        const int queueIdx = m_index + 1 + (upcomingIndex - m_playNext.size());
-        if (queueIdx >= m_queue.size()) return;
-        m_queue.removeAt(queueIdx);
-    }
+    const int idx = indexOfEntry(entryUid);
+    if (idx < upcomingStart())
+        return;
+    m_queue.removeAt(idx);
+    if (m_index < 0 && idx < m_startIndex)
+        --m_startIndex;
+    if (m_index < 0)
+        m_startIndex = qBound(0, m_startIndex, m_queue.size());
     emit queueChanged();
 }
 
@@ -78,38 +134,51 @@ void PlayQueue::setShuffle(bool enabled)
     if (m_shuffle == enabled) return;
     m_shuffle = enabled;
     if (enabled && !m_queue.isEmpty())
-        shuffleQueue(m_index);
+        shuffleUpcoming();
     emit queueChanged();
 }
 
 void PlayQueue::shuffleNow()
 {
     if (m_queue.isEmpty()) return;
-    shuffleQueue(m_index);
+    shuffleUpcoming();
     emit queueChanged();
 }
 
-void PlayQueue::addToQueue(const QJsonObject &track)
+quint64 PlayQueue::addToQueue(const QJsonObject &track)
 {
-    m_playNext.append(track);
+    if (!track["streamable"].toBool(true))
+        return 0;
+    QueueEntry entry = makeEntry(track, false);
+    m_queue.append(entry);
     emit queueChanged();
+    return entry.uid;
 }
 
-void PlayQueue::playNext(const QJsonObject &track)
+quint64 PlayQueue::playNext(const QJsonObject &track)
 {
-    m_playNext.prepend(track);
+    if (!track["streamable"].toBool(true))
+        return 0;
+    int at = upcomingStart();
+    // A new context's selected start entry is already pending playback; a
+    // play-next insertion belongs immediately after it, not before it.
+    if (m_index < 0 && m_startIndex < m_queue.size())
+        at = m_startIndex + 1;
+    QueueEntry entry = makeEntry(track, true);
+    m_queue.insert(at, entry);
     emit queueChanged();
+    return entry.uid;
 }
 
 bool PlayQueue::hasCurrent() const
 {
-    return (!m_playNext.isEmpty()) || (!m_queue.isEmpty());
+    return m_index >= 0 && m_index < m_queue.size();
 }
 
 QJsonObject PlayQueue::current() const
 {
-    if (!m_playNext.isEmpty()) return m_playNext.first();
-    if (m_index < m_queue.size()) return m_queue.at(m_index);
+    if (hasCurrent())
+        return m_queue.at(m_index).track;
     return {};
 }
 
@@ -118,23 +187,27 @@ qint64 PlayQueue::currentId() const
     return static_cast<qint64>(current()["id"].toDouble());
 }
 
+quint64 PlayQueue::currentEntryUid() const
+{
+    return hasCurrent() ? m_queue.at(m_index).uid : 0;
+}
+
+quint64 PlayQueue::startEntryUid() const
+{
+    if (hasCurrent())
+        return m_queue.at(m_index).uid;
+    if (m_startIndex >= 0 && m_startIndex < m_queue.size())
+        return m_queue.at(m_startIndex).uid;
+    return 0;
+}
+
 QJsonObject PlayQueue::advance()
 {
-    if (!m_playNext.isEmpty()) {
-        // Splice the play-next item into the main queue right after the current
-        // index so current()/currentId() reflect the track actually playing.
-        const QJsonObject next = m_playNext.takeFirst();
-        const int insertAt = qMin(m_index + 1, m_queue.size());
-        m_queue.insert(insertAt, next);
-        m_index = insertAt;
-        emit queueChanged();
-        return next;
-    }
-    if (m_index + 1 >= m_queue.size())
+    const QueueEntry next = peekNextEntry();
+    if (next.uid == 0)
         return {};
-    ++m_index;
-    emit queueChanged();
-    return current();
+    commitEntry(next.uid);
+    return next.track;
 }
 
 QJsonObject PlayQueue::stepBack()
@@ -143,77 +216,151 @@ QJsonObject PlayQueue::stepBack()
         --m_index;
         emit queueChanged();
     }
-    return m_index < m_queue.size() ? m_queue.at(m_index) : QJsonObject{};
+    return current();
 }
 
 bool PlayQueue::canGoNext() const
 {
-    return !m_playNext.isEmpty() || (m_index + 1 < m_queue.size());
+    return upcomingStart() < m_queue.size();
+}
+
+bool PlayQueue::commitEntry(quint64 entryUid)
+{
+    const int idx = indexOfEntry(entryUid);
+    if (idx < 0)
+        return false;
+    if (idx == m_index)
+        return true;
+    m_index = idx;
+    // Consume the play-next marker once the entry has become current.
+    m_queue[idx].playNext = false;
+    emit queueChanged();
+    return true;
 }
 
 void PlayQueue::setCurrentById(qint64 id)
 {
-    m_playNext.clear();
-    for (int i = 0; i < m_queue.size(); ++i) {
-        if (static_cast<qint64>(m_queue[i]["id"].toDouble()) == id) {
-            m_index = i;
-            emit queueChanged();
+    for (const QueueEntry &entry : m_queue) {
+        if (static_cast<qint64>(entry.track["id"].toDouble()) == id) {
+            commitEntry(entry.uid);
             return;
         }
     }
 }
 
-QVector<QJsonObject> PlayQueue::upcomingTracks() const
+QVector<QueueEntry> PlayQueue::upcomingEntries() const
 {
-    QVector<QJsonObject> result;
-    const int tailCount = qMax(0, m_queue.size() - m_index - 1);
-    result.reserve(m_playNext.size() + tailCount);
-    result.append(m_playNext);
-    for (int i = m_index + 1; i < m_queue.size(); ++i)
+    QVector<QueueEntry> result;
+    const int start = upcomingStart();
+    if (start >= m_queue.size())
+        return result;
+    result.reserve(m_queue.size() - start);
+    for (int i = start; i < m_queue.size(); ++i)
         result.append(m_queue.at(i));
     return result;
 }
 
+QVector<QJsonObject> PlayQueue::upcomingTracks() const
+{
+    QVector<QJsonObject> result;
+    const QVector<QueueEntry> entries = upcomingEntries();
+    result.reserve(entries.size());
+    for (const QueueEntry &entry : entries)
+        result.append(entry.track);
+    return result;
+}
+
+QueueEntry PlayQueue::peekNextEntry() const
+{
+    const int start = upcomingStart();
+    if (start < m_queue.size())
+        return m_queue.at(start);
+    return {};
+}
+
+QueueEntry PlayQueue::peekEntryAfter(quint64 entryUid) const
+{
+    if (hasCurrent() && m_queue.at(m_index).uid == entryUid)
+        return peekNextEntry();
+    const int idx = indexOfEntry(entryUid);
+    if (idx >= upcomingStart() && idx + 1 < m_queue.size())
+        return m_queue.at(idx + 1);
+    return {};
+}
+
+QueueEntry PlayQueue::peekEntryBefore(quint64 entryUid) const
+{
+    const int idx = indexOfEntry(entryUid);
+    if (idx > 0)
+        return m_queue.at(idx - 1);
+    return {};
+}
+
+QueueEntry PlayQueue::peekPreviousEntry() const
+{
+    if (m_index > 0)
+        return m_queue.at(m_index - 1);
+    return {};
+}
+
 QJsonObject PlayQueue::peekNext() const
 {
-    if (!m_playNext.isEmpty())
-        return m_playNext.first();
-    if (m_index + 1 < m_queue.size())
-        return m_queue.at(m_index + 1);
-    return {};
+    return peekNextEntry().track;
 }
 
-QJsonObject PlayQueue::skipToUpcoming(int upcomingIndex)
+bool PlayQueue::hasEntry(quint64 entryUid) const
 {
-    if (upcomingIndex < 0) return {};
-    const int tailCount = qMax(0, m_queue.size() - m_index - 1);
-    if (upcomingIndex >= m_playNext.size() + tailCount) return {};
-    // Remove items 0..upcomingIndex-1 from the front of upcoming
-    for (int i = 0; i < upcomingIndex; ++i) {
-        if (!m_playNext.isEmpty())
-            m_playNext.removeFirst();
-        else if (m_index + 1 < m_queue.size())
-            ++m_index;
-    }
-    // Pop and return the target (now at upcoming[0])
-    if (!m_playNext.isEmpty()) {
-        const QJsonObject t = m_playNext.takeFirst();
-        emit queueChanged();
-        return t;
-    }
-    if (m_index + 1 < m_queue.size()) {
-        ++m_index;
-        emit queueChanged();
-        return m_queue.at(m_index);
-    }
-    emit queueChanged();
-    return {};
+    return indexOfEntry(entryUid) >= 0;
 }
 
-void PlayQueue::setUpcomingOrder(const QVector<QJsonObject> &newOrder)
+QJsonObject PlayQueue::trackForEntry(quint64 entryUid) const
 {
-    m_playNext = newOrder;
-    m_queue.resize(m_index + 1); // drop old main-queue tail
+    const int idx = indexOfEntry(entryUid);
+    return idx >= 0 ? m_queue.at(idx).track : QJsonObject{};
+}
+
+int PlayQueue::playNextCount() const
+{
+    int count = 0;
+    for (int i = upcomingStart(); i < m_queue.size(); ++i)
+        if (m_queue.at(i).playNext)
+            ++count;
+    return count;
+}
+
+void PlayQueue::setUpcomingOrder(const QVector<quint64> &entryUids)
+{
+    const int start = upcomingStart();
+    if (start >= m_queue.size())
+        return;
+
+    QVector<QueueEntry> oldTail;
+    oldTail.reserve(m_queue.size() - start);
+    for (int i = start; i < m_queue.size(); ++i)
+        oldTail.append(m_queue.at(i));
+
+    QVector<QueueEntry> newTail;
+    QVector<bool> used(oldTail.size(), false);
+    newTail.reserve(oldTail.size());
+
+    for (quint64 uid : entryUids) {
+        for (int i = 0; i < oldTail.size(); ++i) {
+            if (!used[i] && oldTail.at(i).uid == uid) {
+                newTail.append(oldTail.at(i));
+                used[i] = true;
+                break;
+            }
+        }
+    }
+    // Preserve any entry omitted by a stale UI model.
+    for (int i = 0; i < oldTail.size(); ++i)
+        if (!used[i])
+            newTail.append(oldTail.at(i));
+
+    m_queue.resize(start);
+    m_queue += newTail;
+    if (m_index < 0)
+        m_startIndex = qBound(0, m_startIndex, m_queue.size());
     emit queueChanged();
 }
 
@@ -222,39 +369,51 @@ void PlayQueue::appendToContext(const QJsonArray &tracks)
     for (const auto &v : tracks) {
         const QJsonObject t = v.toObject();
         if (t["streamable"].toBool(true))
-            m_queue.append(t);
+            m_queue.append(makeEntry(t, false));
     }
     emit queueChanged();
 }
 
-void PlayQueue::moveUpcomingToTop(int upcomingIndex)
+void PlayQueue::moveUpcomingToTop(quint64 entryUid)
 {
-    if (upcomingIndex < 0) return;
-    QJsonObject track;
-    if (upcomingIndex < m_playNext.size()) {
-        if (upcomingIndex == 0) return; // already at top
-        track = m_playNext.takeAt(upcomingIndex);
-    } else {
-        const int queueIdx = m_index + 1 + (upcomingIndex - m_playNext.size());
-        if (queueIdx >= m_queue.size()) return;
-        track = m_queue.takeAt(queueIdx);
+    const int idx = indexOfEntry(entryUid);
+    if (idx < upcomingStart())
+        return;
+    const int start = upcomingStart();
+    if (idx == start) {
+        if (!m_queue.at(start).playNext) {
+            m_queue[start].playNext = true;
+            emit queueChanged();
+        }
+        return;
     }
-    m_playNext.prepend(track);
+    QueueEntry entry = m_queue.takeAt(idx);
+    entry.playNext = true;
+    m_queue.insert(start, entry);
     emit queueChanged();
 }
 
-void PlayQueue::shuffleQueue(int keepAtFront)
+void PlayQueue::shuffleUpcoming()
 {
-    if (m_queue.isEmpty()) return;
+    const int start = upcomingStart();
+    if (start >= m_queue.size())
+        return;
+
+    QVector<QueueEntry> priority;
+    QVector<QueueEntry> normal;
+    for (int i = start; i < m_queue.size(); ++i) {
+        if (m_queue.at(i).playNext)
+            priority.append(m_queue.at(i));
+        else
+            normal.append(m_queue.at(i));
+    }
+
     static thread_local std::mt19937 rng{std::random_device{}()};
-    // Keep the current track at index 0 of the remaining queue
-    if (keepAtFront >= 0 && keepAtFront < m_queue.size()) {
-        QJsonObject current = m_queue.takeAt(keepAtFront);
-        std::shuffle(m_queue.begin(), m_queue.end(), rng);
-        m_queue.prepend(current);
-    } else {
-        std::shuffle(m_queue.begin(), m_queue.end(), rng);
-    }
-    m_index = 0;
-    emit queueChanged();
+    std::shuffle(normal.begin(), normal.end(), rng);
+
+    m_queue.resize(start);
+    m_queue += priority;
+    m_queue += normal;
+    if (m_index < 0)
+        m_startIndex = qBound(0, m_startIndex, m_queue.size());
 }

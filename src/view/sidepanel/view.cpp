@@ -236,7 +236,13 @@ void SearchTab::onItemDoubleClicked(QTreeWidgetItem *item, int)
     const QString type = item->data(0, TypeRole).toString();
 
     if (type == QStringLiteral("track")) {
-        emit trackPlayRequested(item->data(0, IdRole).toLongLong());
+        const qint64 trackId = item->data(0, IdRole).toLongLong();
+        const QJsonObject track = item->data(0, JsonRole).toJsonObject();
+        if (trackId > 0) {
+            if (!track.isEmpty())
+                m_queue->setContext(QJsonArray{track}, 0);
+            emit trackPlayRequested(trackId);
+        }
     } else if (type == QStringLiteral("album")) {
         emit albumSelected(item->data(1, IdRole).toString());
     } else if (type == QStringLiteral("artist")) {
@@ -340,7 +346,9 @@ void SearchTab::showTrackContextMenu(QTreeWidget *tree, const QPoint &pos)
     menu.addSeparator();
     auto *info = menu.addAction(tr("Track info..."));
 
-    connect(playNow, &QAction::triggered, this, [this, trackId] {
+    connect(playNow, &QAction::triggered, this, [this, trackId, trackJson] {
+        if (!trackJson.isEmpty())
+            m_queue->setContext(QJsonArray{trackJson}, 0);
         emit trackPlayRequested(trackId);
     });
     connect(playNext, &QAction::triggered, this, [this, trackJson] {

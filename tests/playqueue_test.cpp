@@ -1,0 +1,215 @@
+#include "playqueue.hpp"
+
+#include <QCoreApplication>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QVector>
+#include <algorithm>
+#include <cstdio>
+
+namespace
+{
+int failures = 0;
+
+void check(bool condition, const char *message)
+{
+    if (condition)
+        return;
+    std::fprintf(stderr, "FAIL: %s\n", message);
+    ++failures;
+}
+
+QJsonObject track(int id, bool streamable = true)
+{
+    return QJsonObject{
+        {"id", id},
+        {"title", QStringLiteral("Track %1").arg(id)},
+        {"streamable", streamable},
+        {"duration", 120},
+    };
+}
+
+QJsonArray tracks(std::initializer_list<int> ids)
+{
+    QJsonArray result;
+    for (int id : ids)
+        result.append(track(id));
+    return result;
+}
+
+QVector<int> ids(const QVector<QueueEntry> &entries)
+{
+    QVector<int> result;
+    for (const QueueEntry &entry : entries)
+        result.append(static_cast<int>(entry.track["id"].toInt()));
+    return result;
+}
+
+bool equalIds(const QVector<QueueEntry> &entries, std::initializer_list<int> expected)
+{
+    return ids(entries) == QVector<int>(expected);
+}
+}
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+
+    // Starting context tracks and streamable filtering/start fallback.
+    {
+        PlayQueue q;
+        const QJsonArray list{
+            track(1),
+            track(2, false),
+            track(3),
+            track(4),
+        };
+        const quint64 start = q.setContext(list, 1);
+        check(start > 0, "non-streamable start selects next streamable entry");
+        check(equalIds(q.upcomingEntries(), {3, 4}), "upcoming starts at selected streamable track");
+        check(q.commitEntry(start), "selected entry can become current");
+        check(!q.hasEntry(0), "zero is not a queue entry");
+    }
+
+    // Empty queue + Add to queue: first item must be visible and playable.
+    {
+        PlayQueue q;
+        const quint64 uid = q.addToQueue(track(1));
+        check(uid > 0, "addToQueue returns an entry id");
+        check(equalIds(q.upcomingEntries(), {1}), "addToQueue on empty queue is upcoming");
+        check(q.startEntryUid() == uid, "addToQueue on empty queue is the start entry");
+        check(q.commitEntry(uid), "queued start entry can be committed");
+        check(q.currentId() == 1, "current is the committed queued entry");
+        check(q.upcomingEntries().isEmpty(), "current entry is no longer upcoming");
+        check(q.startEntryUid() == uid, "stopped/ended current entry can be replayed");
+    }
+
+    // Play next / Add to queue ordering, stable UI targeting, and reordering.
+    {
+        PlayQueue q;
+        const quint64 a = q.setContext(tracks({1, 2, 3}), 0);
+        check(q.commitEntry(a), "first context entry commits");
+
+        const quint64 p1 = q.playNext(track(9));
+        const quint64 p2 = q.playNext(track(8));
+        const quint64 tail = q.addToQueue(track(7));
+        check(equalIds(q.upcomingEntries(), {8, 9, 2, 3, 7}),
+              "play-next prepends and add-to-queue appends");
+
+        check(q.commitEntry(p2), "newest play-next entry commits");
+        check(equalIds(q.upcomingEntries(), {9, 2, 3, 7}),
+              "committed play-next entry leaves upcoming");
+        check(q.currentId() == 8, "play-next becomes current only when committed");
+
+        q.removeUpcoming(p1);
+        check(equalIds(q.upcomingEntries(), {2, 3, 7}),
+              "remove by uid removes the exact play-next occurrence");
+
+        q.moveUpcomingToTop(tail);
+        check(equalIds(q.upcomingEntries(), {7, 2, 3}),
+              "move-to-top by uid keeps remaining order");
+
+        const QVector<QueueEntry> before = q.upcomingEntries();
+        QVector<quint64> reordered{before.at(2).uid, before.at(0).uid, before.at(1).uid};
+        q.setUpcomingOrder(reordered);
+        check(equalIds(q.upcomingEntries(), {3, 7, 2}),
+              "upcoming reorder follows stable entry ids");
+        check(q.currentId() == 8, "reorder does not change current entry");
+    }
+
+    // Play next added while a newly selected context is still resolving.
+    {
+        PlayQueue q;
+        const quint64 start = q.setContext(tracks({1, 2, 3}), 1);
+        const quint64 next = q.playNext(track(9));
+        check(equalIds(q.upcomingEntries(), {2, 9, 3}),
+              "play-next while start pending goes after pending start");
+        check(q.commitEntry(start), "pending start commits");
+        check(equalIds(q.upcomingEntries(), {9, 3}),
+              "play-next follows pending start");
+        check(q.commitEntry(next), "play-next commits after start");
+        check(q.currentId() == 9, "play-next becomes current");
+    }
+
+    // Duplicate track ids remain distinct and Previous can recommit history.
+    {
+        PlayQueue q;
+        const quint64 start = q.setContext(tracks({7, 8, 7, 9}), 1);
+        check(q.commitEntry(start), "duplicate context start commits");
+        const QVector<QueueEntry> up = q.upcomingEntries();
+        check(ids(up) == QVector<int>({7, 9}), "duplicates stay in upcoming");
+        check(up.at(0).uid != start, "duplicate occurrences have different uids");
+        q.removeUpcoming(up.at(0).uid);
+        check(equalIds(q.upcomingEntries(), {9}), "removing one duplicate keeps the other occurrences");
+
+        const quint64 next = q.peekNextEntry().uid;
+        check(q.commitEntry(next), "next commits");
+        const QueueEntry prev = q.peekPreviousEntry();
+        check(prev.uid == start, "previous points to history entry");
+        check(q.commitEntry(prev.uid), "previous history entry can be recommitted");
+        check(q.currentId() == 8, "previous restores prior track");
+        check(equalIds(q.upcomingEntries(), {9}),
+              "entries after previous become upcoming again");
+    }
+
+    // Empty queue Play next and Clear upcoming behavior.
+    {
+        PlayQueue q;
+        const quint64 next = q.playNext(track(9));
+        check(q.startEntryUid() == next, "play-next on empty queue is playable");
+        check(equalIds(q.upcomingEntries(), {9}), "play-next on empty queue is visible");
+        check(q.commitEntry(next), "play-next on empty queue commits");
+        q.clearUpcoming();
+        check(q.currentId() == 9, "clear upcoming keeps current entry");
+        check(q.startEntryUid() == next, "clear upcoming keeps stopped current replayable");
+
+        PlayQueue single;
+        single.addToQueue(track(5));
+        single.clearUpcoming();
+        check(single.upcomingEntries().isEmpty(), "clear upcoming drops queued-only entries");
+        check(single.startEntryUid() == 0, "clear upcoming leaves no start when queue was not started");
+    }
+
+    // Shuffle preserves current/history and never resurfaces played tracks.
+    {
+        PlayQueue q;
+        const quint64 start = q.setContext(tracks({1, 2, 3, 4, 5}), 1);
+        check(q.commitEntry(start), "shuffle test start commits");
+        q.shuffleNow();
+        check(q.currentId() == 2, "shuffle keeps current entry");
+        check(q.upcomingEntries().size() == 3, "shuffle only shuffles upcoming tail");
+        const QVector<QueueEntry> up = q.upcomingEntries();
+        QVector<int> sorted = ids(up);
+        std::sort(sorted.begin(), sorted.end());
+        check(sorted == QVector<int>({3, 4, 5}), "shuffle does not resurface history or duplicate tracks");
+
+        PlayQueue fresh;
+        const quint64 first = fresh.setContext(tracks({10, 20, 30, 40}), 0);
+        fresh.shuffleNow();
+        const quint64 shuffledStart = fresh.startEntryUid();
+        check(shuffledStart > 0, "play-all shuffle has a start entry");
+        check(fresh.upcomingEntries().size() == 4, "play-all shuffle keeps full context");
+        check(fresh.trackForEntry(shuffledStart)["id"].toInt() != 0,
+              "shuffled start maps to a real track");
+        (void)first;
+    }
+
+    // Starting a new context invalidates stale entry ids.
+    {
+        PlayQueue q;
+        const quint64 old = q.setContext(tracks({1, 2}), 0);
+        const quint64 generation = q.contextGeneration();
+        const quint64 fresh = q.setContext(tracks({3, 4}), 0);
+        check(q.contextGeneration() != generation, "new context increments generation");
+        check(!q.hasEntry(old), "old context entry id is invalid");
+        check(!q.commitEntry(old), "stale entry cannot commit");
+        check(q.hasEntry(fresh), "new context entry is valid");
+    }
+
+    if (failures > 0) {
+        std::fprintf(stderr, "%d check(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("playqueue_test: all checks passed\n");
+    return 0;
+}

@@ -52,6 +52,10 @@ enum QobuzEvent {
     EV_DOWNLOAD_FAILED       = 38,
     EV_DOWNLOAD_CANCELLED    = 39,
     EV_AUTH_REFRESH_OK       = 40,
+    EV_PLAYBACK_STARTED      = 41,
+    EV_PLAYBACK_FINISHED     = 42,
+    EV_PREFETCH_READY        = 43,
+    EV_PREFETCH_FAILED       = 44,
 };
 
 // Callback signature
@@ -71,7 +75,7 @@ void qobuz_backend_get_user(QobuzBackendOpaque *backend);
 // Catalog
 void qobuz_backend_search(QobuzBackendOpaque *backend, const char *query, uint32_t offset, uint32_t limit);
 void qobuz_backend_most_popular_search(QobuzBackendOpaque *backend, const char *query, uint32_t limit);
-void qobuz_backend_get_dynamic_suggestions(QobuzBackendOpaque *backend, const char *listened_track_ids_json, const char *tracks_to_analyze_json, uint32_t limit);
+void qobuz_backend_get_dynamic_suggestions(QobuzBackendOpaque *backend, const char *listened_track_ids_json, const char *tracks_to_analyze_json, uint32_t limit, uint64_t request_id);
 void qobuz_backend_get_album(QobuzBackendOpaque *backend, const char *album_id);
 void qobuz_backend_get_artist(QobuzBackendOpaque *backend, int64_t artist_id);
 void qobuz_backend_get_playlist(QobuzBackendOpaque *backend, int64_t playlist_id, uint32_t offset, uint32_t limit);
@@ -84,7 +88,8 @@ void qobuz_backend_get_fav_artists(QobuzBackendOpaque *backend, uint32_t offset,
 void qobuz_backend_get_user_playlists(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit);
 
 // Playback
-void    qobuz_backend_play_track(QobuzBackendOpaque *backend, int64_t track_id, int32_t format_id);
+void    qobuz_backend_play_track(QobuzBackendOpaque *backend, int64_t track_id, int32_t format_id, uint64_t request_id);
+void    qobuz_backend_cancel_playback_request(QobuzBackendOpaque *backend, uint64_t request_id);
 void    qobuz_backend_pause(QobuzBackendOpaque *backend);
 void    qobuz_backend_resume(QobuzBackendOpaque *backend);
 void    qobuz_backend_stop(QobuzBackendOpaque *backend);
@@ -100,7 +105,8 @@ int      qobuz_backend_take_track_transitioned(QobuzBackendOpaque *backend);
 // ReplayGain / Gapless
 void qobuz_backend_set_replaygain(QobuzBackendOpaque *backend, bool enabled);
 void qobuz_backend_set_gapless(QobuzBackendOpaque *backend, bool enabled);
-void qobuz_backend_prefetch_track(QobuzBackendOpaque *backend, int64_t track_id, int32_t format_id);
+void qobuz_backend_prefetch_track(QobuzBackendOpaque *backend, int64_t track_id, int32_t format_id, uint64_t request_id);
+void qobuz_backend_cancel_prefetch(QobuzBackendOpaque *backend);
 
 // Artist releases (auto-paginates to fetch all)
 void qobuz_backend_get_artist_releases(QobuzBackendOpaque *backend, int64_t artist_id, const char *release_type, uint32_t limit, uint32_t offset);

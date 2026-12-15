@@ -11,10 +11,11 @@
 #include <QDateTime>
 #include <QSignalBlocker>
 
-MainToolBar::MainToolBar(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
+MainToolBar::MainToolBar(QobuzBackend *backend, PlayQueue *queue, PlaybackController *controller, QWidget *parent)
     : QToolBar(parent)
     , m_backend(backend)
     , m_queue(queue)
+    , m_controller(controller)
 {
     setMovable(false);
     setFloatable(false);
@@ -209,10 +210,6 @@ MainToolBar::MainToolBar(QobuzBackend *backend, PlayQueue *queue, QWidget *paren
     connect(m_backend, &QobuzBackend::stateChanged,    this, &MainToolBar::onBackendStateChanged);
     connect(m_backend, &QobuzBackend::trackChanged,    this, &MainToolBar::onTrackChanged);
     connect(m_backend, &QobuzBackend::positionChanged, this, &MainToolBar::onPositionChanged);
-    connect(m_backend, &QobuzBackend::trackFinished,   this, &MainToolBar::onTrackFinished);
-    connect(m_backend, &QobuzBackend::trackTransitioned, this, &MainToolBar::onTrackTransitioned);
-    connect(m_backend, &QobuzBackend::dynamicSuggestionsLoaded,
-            this, &MainToolBar::onDynamicSuggestionsLoaded);
 
     // ---- Queue signals ----
     connect(m_queue, &PlayQueue::queueChanged, this, &MainToolBar::onQueueChanged);
@@ -316,26 +313,17 @@ void MainToolBar::setTransfersToggleChecked(bool checked)
 
 void MainToolBar::onPlayPause()
 {
-    if (m_playing) m_backend->pause();
-    else           m_backend->resume();
+    m_controller->togglePlayPause();
 }
 
 void MainToolBar::onPrevious()
 {
-    if (!m_queue->canGoPrev()) return;
-    const QJsonObject track = m_queue->stepBack();
-    const qint64 id = static_cast<qint64>(track["id"].toDouble());
-    if (id > 0)
-        m_backend->playTrack(id, AppSettings::instance().preferredFormat());
+    m_controller->playPrevious();
 }
 
 void MainToolBar::onNext()
 {
-    if (!m_queue->canGoNext()) return;
-    const QJsonObject track = m_queue->advance();
-    const qint64 id = static_cast<qint64>(track["id"].toDouble());
-    if (id > 0)
-        m_backend->playTrack(id, AppSettings::instance().preferredFormat());
+    m_controller->playNext();
 }
 
 void MainToolBar::onProgressReleased()
@@ -360,50 +348,27 @@ void MainToolBar::onVolumeChanged(int volume)
 
 void MainToolBar::onBackendStateChanged(const QString &state)
 {
-    setPlaying(state == QStringLiteral("playing"));
+    const bool playing = state == QStringLiteral("playing");
+    setPlaying(playing);
+    if (state == QStringLiteral("idle")) {
+        m_seekPending = false;
+        m_seeking = false;
+        m_progress->blockSignals(true);
+        m_progress->setValue(0);
+        m_progress->blockSignals(false);
+        m_position->setText(QStringLiteral("0:00 / 0:00"));
+    }
 }
 
 void MainToolBar::onTrackChanged(const QJsonObject &track)
 {
-    m_prefetchedTrackId = 0;
     m_seekPending = false;
     m_seeking = false;
     setCurrentTrack(track);
-
-    const qint64 trackId = static_cast<qint64>(track["id"].toDouble());
-    if (trackId <= 0)
-        return;
-
-    const qint64 artistId = static_cast<qint64>(
-        track["performer"].toObject()["id"].toDouble());
-    const qint64 genreId = static_cast<qint64>(
-        track["album"].toObject()["genre"].toObject()["id"].toDouble());
-    const qint64 labelId = static_cast<qint64>(
-        track["album"].toObject()["label"].toObject()["id"].toDouble());
-
-    m_recentTracks.append(RecentTrackSeed{trackId, artistId, genreId, labelId});
-    while (m_recentTracks.size() > 32)
-        m_recentTracks.removeFirst();
 }
 
 void MainToolBar::onPositionChanged(quint64 position, quint64 duration)
 {
-    // Gapless prefetch: buffer the next track in the backend before the current one ends
-    if (AppSettings::instance().gaplessEnabled() && duration > 0) {
-        if ((position > duration / 2) || (duration > 60 && (duration - position) <= 60)) {
-            if (m_prefetchedTrackId == 0 && m_queue->canGoNext()) {
-                const QJsonObject next = m_queue->peekNext();
-                if (!next.isEmpty()) {
-                    const qint64 nextId = static_cast<qint64>(next["id"].toDouble());
-                    if (nextId > 0) {
-                        m_prefetchedTrackId = nextId;
-                        m_backend->prefetchTrack(nextId, AppSettings::instance().preferredFormat());
-                    }
-                }
-            }
-        }
-    }
-
     if (m_seekPending) {
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
         const quint64 delta = (position > m_pendingSeekTarget)
@@ -417,37 +382,6 @@ void MainToolBar::onPositionChanged(quint64 position, quint64 duration)
     }
 
     updateProgress(position, duration);
-}
-
-void MainToolBar::onTrackFinished()
-{
-    if (m_queue->canGoNext()) {
-        onNext();
-    } else if (AppSettings::instance().autoplayEnabled()) {
-        requestAutoplaySuggestions();
-    } else {
-        setPlaying(false);
-        m_progress->setValue(0);
-        m_position->setText(QStringLiteral("0:00 / 0:00"));
-    }
-}
-
-void MainToolBar::onTrackTransitioned()
-{
-    if (m_queue->canGoNext()) {
-        const QJsonObject track = m_queue->advance();
-        const qint64 id = static_cast<qint64>(track["id"].toDouble());
-        setCurrentTrack(track);
-        m_backend->manuallyEmitTrackChanged(track);
-        // If play-next was added after the gapless prefetch, the backend has a
-        // different track buffered. Override it with an explicit playTrack call.
-        if (m_prefetchedTrackId != 0 && id != m_prefetchedTrackId && id > 0)
-            m_backend->playTrack(id, AppSettings::instance().preferredFormat());
-        m_prefetchedTrackId = 0;
-    } else {
-        m_prefetchedTrackId = 0;
-        onTrackFinished();
-    }
 }
 
 void MainToolBar::onQueueChanged()
@@ -464,66 +398,6 @@ void MainToolBar::onShuffleToggled(bool checked)
 void MainToolBar::onAutoplayToggled(bool checked)
 {
     AppSettings::instance().setAutoplayEnabled(checked);
-}
-
-void MainToolBar::requestAutoplaySuggestions()
-{
-    if (m_fetchingAutoplay)
-        return;
-
-    QJsonArray listenedIds;
-    QJsonArray analyze;
-
-    const int n = m_recentTracks.size();
-    for (int i = 0; i < n; ++i) {
-        const RecentTrackSeed &t = m_recentTracks.at(i);
-
-        listenedIds.append(t.trackId);
-
-        if (i < qMax(0, n - 5))
-            continue;
-
-        analyze.append(QJsonObject{
-            {"track_id", t.trackId},
-            {"artist_id", t.artistId},
-            {"genre_id", t.genreId},
-            {"label_id", t.labelId},
-        });
-    }
-
-    if (listenedIds.isEmpty() || analyze.isEmpty()) {
-        setPlaying(false);
-        m_progress->setValue(0);
-        m_position->setText(QStringLiteral("0:00 / 0:00"));
-        return;
-    }
-
-    m_fetchingAutoplay = true;
-    m_backend->getDynamicSuggestions(listenedIds, analyze, 50);
-}
-
-void MainToolBar::onDynamicSuggestionsLoaded(const QJsonObject &result)
-{
-    m_fetchingAutoplay = false;
-
-    QJsonArray items;
-    if (result["tracks"].isObject())
-        items = result["tracks"].toObject()["items"].toArray();
-    if (items.isEmpty() && result["dynamic"].isObject())
-        items = result["dynamic"].toObject()["items"].toArray();
-    if (items.isEmpty())
-        items = result["items"].toArray();
-
-    if (items.isEmpty()) {
-        setPlaying(false);
-        m_progress->setValue(0);
-        m_position->setText(QStringLiteral("0:00 / 0:00"));
-        return;
-    }
-
-    m_queue->appendToContext(items);
-    if (m_queue->canGoNext())
-        onNext();
 }
 
 void MainToolBar::fetchAlbumArt(const QString &url)

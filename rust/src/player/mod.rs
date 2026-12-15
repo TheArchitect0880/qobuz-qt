@@ -8,12 +8,13 @@ use std::sync::{
 use std::time::Duration;
 
 use crate::api::TrackDto;
-use decoder::NextAction;
+use crate::{call_cb, EventCallback, SendPtr, EV_PLAYBACK_FINISHED, EV_PLAYBACK_STARTED, EV_STATE_CHANGED, EV_TRACK_CHANGED};
 
 #[derive(Clone)]
 pub enum PlayerCommand {
     Play(TrackInfo),
     QueueNext(TrackInfo),
+    CancelPrefetched,
     Pause,
     Resume,
     Stop,
@@ -22,12 +23,21 @@ pub enum PlayerCommand {
 
 #[derive(Clone)]
 pub struct TrackInfo {
+    pub request_id: u64,
+    pub prefetch_generation: u64,
     pub track: TrackDto,
     pub url: String,
     pub n_segments: u32,
     pub encryption_key: Option<String>,
     pub replaygain_db: Option<f64>,
     pub prefetch_data: Option<decoder::PrefetchData>,
+}
+
+pub enum PlaybackEnd {
+    Eof,
+    Stopped,
+    Interrupted(TrackInfo),
+    Transition(TrackInfo),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +61,7 @@ pub struct PlayerStatus {
     pub seek_target_secs: Arc<AtomicU64>,
     pub replaygain_gain: Arc<std::sync::Mutex<f32>>,
     pub gapless: Arc<AtomicBool>,
+    pub prefetch_generation: Arc<AtomicU64>,
 }
 
 impl PlayerStatus {
@@ -67,6 +78,7 @@ impl PlayerStatus {
             seek_target_secs: Arc::new(AtomicU64::new(0)),
             replaygain_gain: Arc::new(std::sync::Mutex::new(1.0)),
             gapless: Arc::new(AtomicBool::new(false)),
+            prefetch_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -84,19 +96,72 @@ impl PlayerStatus {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct EventSink {
+    cb: EventCallback,
+    ud: SendPtr,
+}
+
+impl EventSink {
+    pub fn new(cb: EventCallback, ud: SendPtr) -> Self {
+        Self { cb, ud }
+    }
+
+    fn emit_json(&self, event: i32, value: serde_json::Value) {
+        call_cb(self.cb, self.ud, event, &value.to_string());
+    }
+
+    pub(super) fn emit_started(&self, info: &TrackInfo) {
+        self.emit_json(
+            EV_PLAYBACK_STARTED,
+            serde_json::json!({
+                "request_id": info.request_id,
+                "track_id": info.track.id,
+            }),
+        );
+        if let Ok(json) = serde_json::to_string(&info.track) {
+            call_cb(self.cb, self.ud, EV_TRACK_CHANGED, &json);
+        }
+        self.emit_json(
+            EV_STATE_CHANGED,
+            serde_json::json!({ "state": "playing" }),
+        );
+    }
+
+    fn emit_finished(&self, request_id: u64, track_id: i64, reason: &str, error: Option<&str>) {
+        let mut obj = serde_json::json!({
+            "request_id": request_id,
+            "track_id": track_id,
+            "reason": reason,
+        });
+        if let Some(error) = error {
+            obj["error"] = serde_json::Value::String(error.to_string());
+        }
+        self.emit_json(EV_PLAYBACK_FINISHED, obj);
+    }
+
+    fn emit_state(&self, state: &str) {
+        self.emit_json(
+            EV_STATE_CHANGED,
+            serde_json::json!({ "state": state }),
+        );
+    }
+}
+
 pub struct Player {
     pub cmd_tx: std::sync::mpsc::SyncSender<PlayerCommand>,
     pub status: PlayerStatus,
 }
 
 impl Player {
-    pub fn new() -> Self {
+    pub fn new(cb: EventCallback, ud: SendPtr) -> Self {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(32);
         let status = PlayerStatus::new();
         let status_clone = status.clone();
+        let sink = EventSink::new(cb, ud);
 
         std::thread::spawn(move || {
-            player_loop(cmd_rx, status_clone);
+            player_loop(cmd_rx, status_clone, sink);
         });
 
         Self { cmd_tx, status }
@@ -114,6 +179,9 @@ impl Player {
     pub fn stop(&self) {
         self.send(PlayerCommand::Stop);
     }
+    pub fn cancel_prefetched(&self) {
+        self.send(PlayerCommand::CancelPrefetched);
+    }
     pub fn set_volume(&self, vol: u8) {
         self.status.volume.store(vol, Ordering::Relaxed);
         self.send(PlayerCommand::SetVolume(vol));
@@ -124,25 +192,34 @@ impl Player {
     }
 }
 
-fn player_loop(rx: std::sync::mpsc::Receiver<PlayerCommand>, status: PlayerStatus) {
+fn cancel_prefetch_data(info: &mut TrackInfo) {
+    if let Some(pd) = info.prefetch_data.take() {
+        pd.cancel.store(true, Ordering::Release);
+    }
+}
+
+fn player_loop(
+    rx: std::sync::mpsc::Receiver<PlayerCommand>,
+    status: PlayerStatus,
+    sink: EventSink,
+) {
     use std::sync::mpsc::RecvTimeoutError;
 
     let mut audio_output: Option<output::AudioOutput> = None;
     let paused = Arc::new(AtomicBool::new(false));
-    let mut pending_action: Option<NextAction> = None;
+    let mut next_info: Option<TrackInfo> = None;
 
     'outer: loop {
-        let info = if let Some(action) = pending_action.take() {
-            match action {
-                NextAction::Play(info) | NextAction::Transition(info) => info,
-            }
+        let info = if let Some(info) = next_info.take() {
+            info
         } else {
             loop {
                 match rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(PlayerCommand::Play(info)) => break info,
-                    Ok(PlayerCommand::QueueNext(info)) => {
-                        // If we are completely idle and get QueueNext, treat as Play
-                        break info;
+                    Ok(PlayerCommand::QueueNext(mut info)) => {
+                        // Idle queue-next is only a prepared prefetch; it must
+                        // never start playback on its own.
+                        cancel_prefetch_data(&mut info);
                     }
                     Ok(PlayerCommand::Stop) => {
                         audio_output = None;
@@ -155,6 +232,7 @@ fn player_loop(rx: std::sync::mpsc::Receiver<PlayerCommand>, status: PlayerStatu
                     Ok(PlayerCommand::SetVolume(v)) => {
                         status.volume.store(v, Ordering::Relaxed);
                     }
+                    Ok(PlayerCommand::CancelPrefetched) => {}
                     Ok(_) => {} // Ignore Pause/Resume when idle
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break 'outer,
@@ -172,31 +250,63 @@ fn player_loop(rx: std::sync::mpsc::Receiver<PlayerCommand>, status: PlayerStatu
         *status.current_track.lock().unwrap() = Some(info.track.clone());
         if let Some(dur) = info.track.duration {
             status.duration_secs.store(dur as u64, Ordering::Relaxed);
+        } else {
+            status.duration_secs.store(0, Ordering::Relaxed);
         }
         status.position_secs.store(0, Ordering::Relaxed);
+        status.track_finished.store(false, Ordering::SeqCst);
+        status.track_transitioned.store(false, Ordering::SeqCst);
         paused.store(false, Ordering::SeqCst);
 
-        // TrackInfo now directly passes the prefetch_data (if it exists) to the decoder
-        match decoder::play_track_inline(info, &status, &paused, &mut audio_output, &rx) {
-            Ok(Some(NextAction::Play(next_track))) => {
-                pending_action = Some(NextAction::Play(next_track));
-                // Interrupted by a manual play, no need to tell C++ to advance the queue
-            }
-            Ok(Some(NextAction::Transition(next_track))) => {
-                pending_action = Some(NextAction::Play(next_track));
+        let request_id = info.request_id;
+        let track_id = info.track.id;
+
+        let result = decoder::play_track_inline(
+            info,
+            &sink,
+            &status,
+            &paused,
+            &mut audio_output,
+            &rx,
+        );
+
+        match result {
+            Ok(PlaybackEnd::Transition(next)) => {
+                sink.emit_finished(request_id, track_id, "eof", None);
                 status.track_transitioned.store(true, Ordering::SeqCst);
+                next_info = Some(next);
             }
-            Ok(None) => {
+            Ok(PlaybackEnd::Interrupted(next)) => {
+                sink.emit_finished(request_id, track_id, "interrupted", None);
+                next_info = Some(next);
+                status.position_secs.store(0, Ordering::Relaxed);
+            }
+            Ok(PlaybackEnd::Stopped) => {
+                sink.emit_finished(request_id, track_id, "stopped", None);
+                audio_output = None;
+                *status.state.lock().unwrap() = PlayerState::Idle;
+                *status.current_track.lock().unwrap() = None;
+                status.position_secs.store(0, Ordering::Relaxed);
+                status.duration_secs.store(0, Ordering::Relaxed);
+                sink.emit_state("idle");
+            }
+            Ok(PlaybackEnd::Eof) => {
+                sink.emit_finished(request_id, track_id, "eof", None);
                 if !status.gapless.load(Ordering::Relaxed) {
                     audio_output = None;
                 }
                 *status.state.lock().unwrap() = PlayerState::Idle;
                 status.track_finished.store(true, Ordering::SeqCst);
+                sink.emit_state("idle");
             }
             Err(e) => {
-                eprintln!("playback error: {e}");
-                *status.state.lock().unwrap() = PlayerState::Error(e.to_string());
+                let msg = e.to_string();
+                eprintln!("playback error: {msg}");
+                sink.emit_finished(request_id, track_id, "error", Some(&msg));
+                audio_output = None;
+                *status.state.lock().unwrap() = PlayerState::Error(msg);
                 status.track_finished.store(true, Ordering::SeqCst);
+                sink.emit_state("idle");
             }
         }
     }
