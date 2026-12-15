@@ -11,6 +11,7 @@ struct QueueEntry {
     quint64 uid = 0;
     QJsonObject track;
     bool playNext = false;
+    bool explicitAddition = false;
 };
 
 /// Local playback queue. Holds an ordered context (history, current, upcoming)
@@ -35,6 +36,9 @@ public:
 
     /// Remove all upcoming entries.
     void clearUpcoming();
+
+    /// Clear the whole queue (used on sign-out).
+    void clear();
 
     /// Remove one upcoming entry by uid.
     void removeUpcoming(quint64 entryUid);
@@ -126,6 +130,7 @@ private:
 
     int upcomingStart() const;
     int indexOfEntry(quint64 entryUid) const;
-    QueueEntry makeEntry(const QJsonObject &track, bool playNext = false);
+    QueueEntry makeEntry(const QJsonObject &track, bool playNext = false,
+                         bool explicitAddition = false);
     void shuffleUpcoming();
 };

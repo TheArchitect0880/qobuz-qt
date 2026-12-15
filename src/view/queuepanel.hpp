@@ -29,6 +29,8 @@ signals:
     void addToPlaylistRequested(qint64 trackId, qint64 playlistId);
     void favTrackRequested(qint64 trackId);
     void unfavTrackRequested(qint64 trackId);
+    void albumRequested(const QString &albumId);
+    void artistRequested(qint64 artistId);
 
 private slots:
     void refresh();

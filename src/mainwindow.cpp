@@ -21,6 +21,9 @@
 #include <QTimer>
 #include <QJsonArray>
 #include <QCloseEvent>
+#include <QEvent>
+#include <QKeyEvent>
+#include <QMouseEvent>
 
 namespace
 {
@@ -34,6 +37,7 @@ MainWindow::MainWindow(QobuzBackend *backend, QWidget *parent)
     setWindowTitle(QStringLiteral("Qobuz"));
     setMinimumSize(800, 500);
     resize(defaultSize());
+    m_rememberLogin = AppSettings::instance().rememberLogin();
 
     // ---- Queue (owned here, shared with toolbar and track list) ----
     m_queue = new PlayQueue(this);
@@ -65,6 +69,8 @@ MainWindow::MainWindow(QobuzBackend *backend, QWidget *parent)
     connectLibrarySignals();
     connectContentSignals();
     connectToolbarSignals();
+    updateNavigationActions();
+    qApp->installEventFilter(this);
 
     // Ctrl+F opens search panel and focuses the search box
     auto *searchShortcut = new QShortcut(QKeySequence::Find, this);
@@ -87,6 +93,11 @@ MainWindow::MainWindow(QobuzBackend *backend, QWidget *parent)
     m_backend->setGapless(AppSettings::instance().gaplessEnabled());
 
     tryRestoreSession();
+}
+
+MainWindow::~MainWindow()
+{
+    qApp->removeEventFilter(this);
 }
 
 void MainWindow::setupDocks()
@@ -117,6 +128,70 @@ void MainWindow::setupDocks()
     m_sidePanel = new SidePanel::View(m_backend, m_queue, this);
     m_sidePanel->hide();
     addDockWidget(Qt::RightDockWidgetArea, m_sidePanel);
+
+    for (QDockWidget *dock : layoutDocks())
+        dock->installEventFilter(this);
+}
+
+QVector<QDockWidget *> MainWindow::layoutDocks() const
+{
+    return {
+        m_libraryDock,
+        m_contextView,
+        m_queuePanel,
+        m_transfersPanel,
+        m_sidePanel,
+    };
+}
+
+bool MainWindow::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::MouseButtonPress
+        || event->type() == QEvent::MouseButtonRelease) {
+        auto *mouse = static_cast<QMouseEvent *>(event);
+        if (mouse->button() == Qt::BackButton || mouse->button() == Qt::ForwardButton) {
+            QWidget *target = qobject_cast<QWidget *>(watched);
+            if (target && isVisible() && isActiveWindow() && !m_loginDialogOpen
+                && (target == this || isAncestorOf(target))) {
+                if (event->type() == QEvent::MouseButtonPress) {
+                    if (mouse->button() == Qt::BackButton)
+                        goBack();
+                    else
+                        goForward();
+                }
+                return true;
+            }
+        }
+    }
+    if (event->type() == QEvent::KeyPress) {
+        auto *key = static_cast<QKeyEvent *>(event);
+        if (key->key() == Qt::Key_Back || key->key() == Qt::Key_Forward) {
+            QWidget *target = qobject_cast<QWidget *>(watched);
+            if (target && isVisible() && isActiveWindow() && !m_loginDialogOpen
+                && (target == this || isAncestorOf(target))) {
+                if (key->key() == Qt::Key_Back)
+                    goBack();
+                else
+                    goForward();
+                return true;
+            }
+        }
+    }
+    if (event->type() == QEvent::Resize) {
+        if (auto *dock = qobject_cast<QDockWidget *>(watched))
+            rememberDockSize(dock);
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
+void MainWindow::rememberDockSize(QDockWidget *dock)
+{
+    if (!dock || dock->isFloating() || !dock->isVisible())
+        return;
+    const QString name = dock->objectName();
+    const QSize size = dock->size();
+    if (!name.isEmpty() && size.width() > 0 && size.height() > 0)
+        m_dockSizes.insert(name, size);
 }
 
 int MainWindow::currentLibraryDockWidth() const
@@ -144,6 +219,21 @@ void MainWindow::restoreWindowLayout()
 {
     AppSettings &settings = AppSettings::instance();
 
+    m_dockSizes.clear();
+    for (QDockWidget *dock : layoutDocks()) {
+        if (!dock)
+            continue;
+        const QString name = dock->objectName();
+        QSize size = settings.dockSize(name);
+        if (size.width() <= 0 && size.height() <= 0 && dock == m_libraryDock) {
+            const int legacyWidth = settings.libraryDockWidth();
+            if (legacyWidth > 0)
+                size = QSize(legacyWidth, 0);
+        }
+        if (size.width() > 0 || size.height() > 0)
+            m_dockSizes.insert(name, size);
+    }
+
     const QByteArray geometry = settings.windowGeometry();
     if (!geometry.isEmpty())
         restoreGeometry(geometry);
@@ -152,7 +242,50 @@ void MainWindow::restoreWindowLayout()
     if (!state.isEmpty())
         restoreState(state, kWindowStateVersion);
 
-    restoreLibraryDockWidth(settings.libraryDockWidth());
+    // Apply after the first layout pass and once more after queued window
+    // show/resize events so stacked dock heights settle correctly.
+    QTimer::singleShot(0, this, [this] {
+        restoreDockSizes();
+        QTimer::singleShot(0, this, &MainWindow::restoreDockSizes);
+    });
+}
+
+void MainWindow::restoreDockSizes()
+{
+    const AppSettings &settings = AppSettings::instance();
+    QHash<int, QList<QDockWidget *>> horizontalDocks;
+    QHash<int, QList<int>> horizontalSizes;
+    QHash<int, QList<QDockWidget *>> verticalDocks;
+    QHash<int, QList<int>> verticalSizes;
+
+    for (QDockWidget *dock : layoutDocks()) {
+        if (!dock || dock->isFloating() || dock->isHidden())
+            continue;
+        const Qt::DockWidgetArea area = dockWidgetArea(dock);
+        if (area == Qt::NoDockWidgetArea)
+            continue;
+
+        QSize size = settings.dockSize(dock->objectName());
+        if (size.width() <= 0 && size.height() <= 0 && dock == m_libraryDock) {
+            const int legacyWidth = settings.libraryDockWidth();
+            if (legacyWidth > 0)
+                size = QSize(legacyWidth, 0);
+        }
+
+        if (size.width() > 0) {
+            horizontalDocks[area].append(dock);
+            horizontalSizes[area].append(size.width());
+        }
+        if (size.height() > 0) {
+            verticalDocks[area].append(dock);
+            verticalSizes[area].append(size.height());
+        }
+    }
+
+    for (auto it = horizontalDocks.cbegin(); it != horizontalDocks.cend(); ++it)
+        resizeDocks(it.value(), horizontalSizes.value(it.key()), Qt::Horizontal);
+    for (auto it = verticalDocks.cbegin(); it != verticalDocks.cend(); ++it)
+        resizeDocks(it.value(), verticalSizes.value(it.key()), Qt::Vertical);
 }
 
 void MainWindow::saveWindowLayout() const
@@ -161,9 +294,19 @@ void MainWindow::saveWindowLayout() const
     settings.setWindowGeometry(saveGeometry());
     settings.setWindowState(saveState(kWindowStateVersion));
 
-    const int libraryWidth = currentLibraryDockWidth();
-    if (libraryWidth > 0)
-        settings.setLibraryDockWidth(libraryWidth);
+    QHash<QString, QSize> sizes = m_dockSizes;
+    for (QDockWidget *dock : layoutDocks()) {
+        if (!dock || dock->isFloating())
+            continue;
+        if (dock->isVisible()) {
+            const QSize size = dock->size();
+            if (size.width() > 0 && size.height() > 0)
+                sizes.insert(dock->objectName(), size);
+        }
+        const QSize saved = sizes.value(dock->objectName());
+        if (saved.width() > 0 && saved.height() > 0)
+            settings.setDockSize(dock->objectName(), saved);
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
@@ -185,8 +328,7 @@ void MainWindow::setupScrobbler()
 
 void MainWindow::setupGapless()
 {
-    // Gapless prefetch is handled in MainToolBar::onPositionChanged, which also
-    // owns the prefetched-track-ID check in onTrackTransitioned. Nothing to do here.
+    // Gapless prefetch and handoff are coordinated by PlaybackController.
 }
 
 void MainWindow::setupMpris()
@@ -242,16 +384,12 @@ void MainWindow::connectBackendSignals()
 {
     connect(m_backend, &QobuzBackend::loginSuccess,   this, &MainWindow::onLoginSuccess);
     connect(m_backend, &QobuzBackend::loginError,     this, &MainWindow::onLoginError);
-    connect(m_backend, &QobuzBackend::authRefreshSuccess, this,
-            [this](const QString &token, const QString &refreshToken, qint64 expiresAt) {
-        AppSettings::instance().setAuthToken(token);
-        AppSettings::instance().setAuthRefreshToken(refreshToken);
-        AppSettings::instance().setAuthExpiresAt(expiresAt);
-        if (!m_restoringSessionRefresh)
-            return;
-        m_restoringSessionRefresh = false;
-        continueRestoredSession();
-    });
+    connect(m_backend, &QobuzBackend::authRefreshSuccess,
+            this, &MainWindow::handleAuthRefreshSuccess);
+    connect(m_backend, &QobuzBackend::authRefreshFailed,
+            this, &MainWindow::handleAuthRefreshFailed);
+    connect(m_backend, &QobuzBackend::authExpired,
+            this, &MainWindow::handleAuthExpired);
     connect(m_backend, &QobuzBackend::userLoaded, this, [this](const QJsonObject &user) {
         const qint64 id = static_cast<qint64>(user["id"].toDouble());
         if (id > 0) {
@@ -266,18 +404,22 @@ void MainWindow::connectBackendSignals()
     connect(m_backend, &QobuzBackend::artistLoaded,     this, &MainWindow::onArtistLoaded);
     connect(m_backend, &QobuzBackend::artistReleasesLoaded,
             m_content, &MainContent::updateArtistReleases);
+    connect(m_backend, &QobuzBackend::artistReleasesFailed,
+            m_content, &MainContent::onArtistReleasesFailed);
     connect(m_backend, &QobuzBackend::deepShuffleTracksLoaded,
             m_content, &MainContent::onDeepShuffleTracks);
     connect(m_backend, &QobuzBackend::playlistLoaded,   this, &MainWindow::onPlaylistLoaded);
     connect(m_backend, &QobuzBackend::playlistCreated,   this, &MainWindow::onPlaylistCreated);
-    connect(m_backend, &QobuzBackend::playlistDeleted,   this, [this](const QJsonObject &) {
-        // status bar message is also shown by library's openPlaylistDeleted handler
-    });
     connect(m_backend, &QobuzBackend::playlistTrackAdded, this, [this](qint64 playlistId) {
         // Refresh the currently shown playlist if a track was added to it
         if (m_content->tracksList()->playlistId() == playlistId)
             m_backend->getPlaylist(playlistId);
         statusBar()->showMessage(tr("Track added to playlist"), 3000);
+    });
+    connect(m_backend, &QobuzBackend::playlistDeleted, this, [this](const QJsonObject &result) {
+        const qint64 deletedId = static_cast<qint64>(result["playlist_id"].toDouble());
+        if (m_currentNav.type == NavType::Playlist && m_currentNav.numericId == deletedId)
+            m_currentNav = NavEntry{};
     });
     connect(m_backend, &QobuzBackend::playlistSubscribed, this, [this](qint64 playlistId) {
         m_userPlaylistIds.insert(playlistId);
@@ -303,12 +445,6 @@ void MainWindow::connectBackendSignals()
         statusBar()->showMessage(tr("Download cancelled: %1").arg(info["label"].toString()), 5000);
     });
     connect(m_backend, &QobuzBackend::error, this, [this](const QString &msg) {
-        if (m_restoringSessionRefresh) {
-            m_restoringSessionRefresh = false;
-            statusBar()->showMessage(tr("Session refresh failed: %1").arg(msg), 6000);
-            QTimer::singleShot(0, this, &MainWindow::showLoginDialog);
-            return;
-        }
         statusBar()->showMessage(tr("Error: %1").arg(msg), 6000);
     });
 }
@@ -334,22 +470,26 @@ void MainWindow::connectLibrarySignals()
 
     // ---- Library → backend ----
     connect(m_library, &List::Library::favTracksRequested, this, [this] {
+        navigateTo({NavType::FavTracks, {}, 0});
         m_showFavTracksOnLoad = true;
         m_backend->getFavTracks();
         statusBar()->showMessage(tr("Loading favorite tracks…"));
     });
     connect(m_library, &List::Library::favAlbumsRequested, this, [this] {
+        navigateTo({NavType::FavAlbums, {}, 0});
         m_showFavAlbumsOnLoad = true;
         m_backend->getFavAlbums();
         statusBar()->showMessage(tr("Loading favorite albums…"));
     });
     connect(m_library, &List::Library::favArtistsRequested, this, [this] {
+        navigateTo({NavType::FavArtists, {}, 0});
         m_showFavArtistsOnLoad = true;
         m_backend->getFavArtists();
         statusBar()->showMessage(tr("Loading favorite artists…"));
     });
     connect(m_library, &List::Library::playlistRequested,
             this, [this](qint64 id, const QString &name) {
+        navigateTo({NavType::Playlist, {}, id});
         m_backend->getPlaylist(id);
         statusBar()->showMessage(tr("Loading playlist: %1…").arg(name));
     });
@@ -359,12 +499,14 @@ void MainWindow::connectLibrarySignals()
         statusBar()->showMessage(tr("Downloading playlist: %1…").arg(name));
     });
     connect(m_library, &List::Library::browseGenresRequested, this, [this] {
+        navigateTo({NavType::Genres, {}, 0});
         const int libraryWidth = currentLibraryDockWidth();
         m_content->showGenreBrowser();
         restoreLibraryDockWidth(libraryWidth);
         statusBar()->showMessage(tr("Browse Genres"));
     });
     connect(m_library, &List::Library::browsePlaylistsRequested, this, [this] {
+        navigateTo({NavType::Playlists, {}, 0});
         const int libraryWidth = currentLibraryDockWidth();
         m_content->showPlaylistBrowser();
         restoreLibraryDockWidth(libraryWidth);
@@ -397,6 +539,23 @@ void MainWindow::connectContentSignals()
         m_backend->deleteTrackFromPlaylist(playlistId, playlistTrackId);
         statusBar()->showMessage(tr("Removing track from playlist…"), 3000);
     });
+    connect(m_content->artistView(), &ArtistView::downloadTracksRequested,
+            this, [this](const QVector<qint64> &trackIds) {
+        const int formatId = AppSettings::instance().downloadFormat();
+        for (qint64 trackId : trackIds)
+            m_backend->downloadTrack(trackId, formatId);
+        statusBar()->showMessage(
+            trackIds.size() == 1
+                ? tr("Downloading track…")
+                : tr("Downloading %1 tracks…").arg(trackIds.size()));
+    });
+    connect(m_content->artistView(), &ArtistView::addToPlaylistRequested,
+            this, [this](qint64 trackId, qint64 playlistId) {
+        m_backend->addTrackToPlaylist(playlistId, trackId);
+        statusBar()->showMessage(tr("Adding track to playlist…"), 3000);
+    });
+    connect(m_content, &MainContent::favTrackRequested,
+            this, &MainWindow::setTrackFavorite);
 
     // ---- Search panel ----
     connect(m_sidePanel, &SidePanel::View::albumSelected,
@@ -410,6 +569,12 @@ void MainWindow::connectContentSignals()
         m_backend->addTrackToPlaylist(playlistId, trackId);
         statusBar()->showMessage(tr("Adding track to playlist..."), 3000);
     });
+    connect(m_sidePanel, &SidePanel::View::favTrackRequested,
+            this, &MainWindow::setTrackFavorite);
+    connect(m_sidePanel, &SidePanel::View::favAlbumRequested,
+            this, [this](const QString &albumId) {
+        setAlbumFavorite(albumId, true);
+    });
 
     // ---- Album / artist navigation from content views ----
     connect(m_content, &MainContent::albumRequested,
@@ -417,20 +582,10 @@ void MainWindow::connectContentSignals()
     connect(m_content, &MainContent::artistRequested,
             this, &MainWindow::onSearchArtistSelected);
     connect(m_content, &MainContent::albumFavoriteToggled,
-            this, [this](const QString &albumId, bool favorite) {
-        if (favorite) {
-            m_backend->addFavAlbum(albumId);
-            m_favAlbumIds.insert(albumId);
-            statusBar()->showMessage(tr("Added album to favorites"), 3000);
-        } else {
-            m_backend->removeFavAlbum(albumId);
-            m_favAlbumIds.remove(albumId);
-            statusBar()->showMessage(tr("Removed album from favorites"), 3000);
-        }
-        m_content->setFavAlbumIds(m_favAlbumIds);
-    });
+            this, &MainWindow::setAlbumFavorite);
     connect(m_content, &MainContent::playlistRequested,
             this, [this](qint64 playlistId) {
+        navigateTo({NavType::Playlist, {}, playlistId});
         m_backend->getPlaylist(playlistId);
         statusBar()->showMessage(tr("Loading playlist…"));
     });
@@ -460,23 +615,9 @@ void MainWindow::connectContentSignals()
     connect(m_contextView, &Context::View::artistRequested,
             this, &MainWindow::onSearchArtistSelected);
     connect(m_contextView, &Context::View::favTrackRequested,
-            this, [this](qint64 trackId) {
-        m_backend->addFavTrack(trackId);
-        m_favTrackIds.insert(trackId);
-        m_toolBar->addFavTrackId(trackId);
-        m_queuePanel->addFavTrackId(trackId);
-        m_contextView->addFavTrackId(trackId);
-        m_content->tracksList()->addFavTrackId(trackId);
-    });
+            this, [this](qint64 trackId) { setTrackFavorite(trackId, true); });
     connect(m_contextView, &Context::View::unfavTrackRequested,
-            this, [this](qint64 trackId) {
-        m_backend->removeFavTrack(trackId);
-        m_favTrackIds.remove(trackId);
-        m_toolBar->removeFavTrackId(trackId);
-        m_queuePanel->removeFavTrackId(trackId);
-        m_contextView->removeFavTrackId(trackId);
-        m_content->tracksList()->removeFavTrackId(trackId);
-    });
+            this, [this](qint64 trackId) { setTrackFavorite(trackId, false); });
 
     // ---- Queue panel ----
     connect(m_queuePanel, &QueuePanel::playEntryRequested,
@@ -487,23 +628,13 @@ void MainWindow::connectContentSignals()
         statusBar()->showMessage(tr("Adding track to playlist…"), 3000);
     });
     connect(m_queuePanel, &QueuePanel::favTrackRequested,
-            this, [this](qint64 trackId) {
-        m_backend->addFavTrack(trackId);
-        m_favTrackIds.insert(trackId);
-        m_toolBar->addFavTrackId(trackId);
-        m_queuePanel->addFavTrackId(trackId);
-        m_contextView->addFavTrackId(trackId);
-        m_content->tracksList()->addFavTrackId(trackId);
-    });
+            this, [this](qint64 trackId) { setTrackFavorite(trackId, true); });
     connect(m_queuePanel, &QueuePanel::unfavTrackRequested,
-            this, [this](qint64 trackId) {
-        m_backend->removeFavTrack(trackId);
-        m_favTrackIds.remove(trackId);
-        m_toolBar->removeFavTrackId(trackId);
-        m_queuePanel->removeFavTrackId(trackId);
-        m_contextView->removeFavTrackId(trackId);
-        m_content->tracksList()->removeFavTrackId(trackId);
-    });
+            this, [this](qint64 trackId) { setTrackFavorite(trackId, false); });
+    connect(m_queuePanel, &QueuePanel::albumRequested,
+            this, &MainWindow::onSearchAlbumSelected);
+    connect(m_queuePanel, &QueuePanel::artistRequested,
+            this, &MainWindow::onSearchArtistSelected);
 }
 
 void MainWindow::connectToolbarSignals()
@@ -535,30 +666,21 @@ void MainWindow::connectToolbarSignals()
         statusBar()->showMessage(tr("Adding track to playlist…"), 3000);
     });
     connect(m_toolBar, &MainToolBar::favTrackRequested,
-            this, [this](qint64 trackId) {
-        m_backend->addFavTrack(trackId);
-        m_favTrackIds.insert(trackId);
-        m_toolBar->addFavTrackId(trackId);
-        m_queuePanel->addFavTrackId(trackId);
-        m_contextView->addFavTrackId(trackId);
-        m_content->tracksList()->addFavTrackId(trackId);
-    });
+            this, [this](qint64 trackId) { setTrackFavorite(trackId, true); });
     connect(m_toolBar, &MainToolBar::unfavTrackRequested,
-            this, [this](qint64 trackId) {
-        m_backend->removeFavTrack(trackId);
-        m_favTrackIds.remove(trackId);
-        m_toolBar->removeFavTrackId(trackId);
-        m_queuePanel->removeFavTrackId(trackId);
-        m_contextView->removeFavTrackId(trackId);
-        m_content->tracksList()->removeFavTrackId(trackId);
-    });
+            this, [this](qint64 trackId) { setTrackFavorite(trackId, false); });
+    connect(m_toolBar, &MainToolBar::backRequested, this, &MainWindow::goBack);
+    connect(m_toolBar, &MainToolBar::forwardRequested, this, &MainWindow::goForward);
 }
 
 void MainWindow::setupMenuBar()
 {
     auto *fileMenu = menuBar()->addMenu(tr("&File"));
-    fileMenu->addAction(Icon::get("im-user-away"), tr("&Sign in…"),
-                        this, &MainWindow::showLoginDialog);
+    m_signInAction = fileMenu->addAction(Icon::get("im-user-away"), tr("&Sign in…"),
+                        this, [this] { showLoginDialog(); });
+    m_signOutAction = fileMenu->addAction(Icon::get("im-user-away"), tr("Sign &out"),
+                        this, &MainWindow::signOut);
+    updateAuthActions();
     fileMenu->addSeparator();
     fileMenu->addAction(Icon::settings(), tr("&Settings…"),
                         this, &MainWindow::showSettingsDialog);
@@ -568,6 +690,9 @@ void MainWindow::setupMenuBar()
     quitAction->setShortcut(QKeySequence::Quit);
 
     auto *viewMenu = menuBar()->addMenu(tr("&View"));
+    viewMenu->addAction(m_toolBar->backAction());
+    viewMenu->addAction(m_toolBar->forwardAction());
+    viewMenu->addSeparator();
     viewMenu->addAction(m_libraryDock->toggleViewAction());
     viewMenu->addAction(m_contextView->toggleViewAction());
     viewMenu->addAction(m_queuePanel->toggleViewAction());
@@ -589,29 +714,86 @@ void MainWindow::setupMenuBar()
 
 void MainWindow::tryRestoreSession()
 {
-    const AppSettings &settings = AppSettings::instance();
-    const QString token = settings.authToken();
-    const QString refreshToken = settings.authRefreshToken();
-    if (token.isEmpty() && refreshToken.isEmpty()) {
-        QTimer::singleShot(200, this, &MainWindow::showLoginDialog);
+    AppSettings &settings = AppSettings::instance();
+    m_rememberLogin = settings.rememberLogin();
+
+    if (!m_rememberLogin) {
+        clearStoredAuth(false);
+        QTimer::singleShot(200, this, [this] { showLoginDialog(); });
         return;
     }
 
-    m_backend->restoreSession(token, refreshToken, settings.authExpiresAt());
-    if (!refreshToken.isEmpty()
-        && (settings.authExpiresAt() <= 0
-            || QDateTime::currentSecsSinceEpoch() + 60 >= settings.authExpiresAt())) {
+    StoredAuthCredentials stored;
+    QString keyringError;
+    const StoredAuthLoadResult loadResult = m_backend->loadStoredAuth(stored, &keyringError);
+    QString storageWarning;
+    if (loadResult == StoredAuthLoadResult::Error)
+        storageWarning = keyringError;
+
+    const QString legacyToken = settings.authToken();
+    const QString legacyRefresh = settings.authRefreshToken();
+    const bool hasLegacy = !legacyToken.isEmpty() || !legacyRefresh.isEmpty();
+    if (hasLegacy) {
+        if (loadResult != StoredAuthLoadResult::Found) {
+            StoredAuthCredentials legacy;
+            legacy.token = legacyToken;
+            legacy.refreshToken = legacyRefresh;
+            legacy.expiresAt = settings.authExpiresAt();
+            QString storeError;
+            if (m_backend->storeStoredAuth(legacy, &storeError)) {
+                stored = legacy;
+                storageWarning.clear();
+            } else {
+                storageWarning = storeError;
+                // Still allow this run to use the session after removing the
+                // plaintext copy from QSettings.
+                stored = legacy;
+            }
+        }
+        settings.clearStoredAuthTokens();
+    }
+
+    if (stored.token.isEmpty() && stored.refreshToken.isEmpty()) {
+        const bool hadKnownUser = !settings.userEmail().isEmpty()
+            || settings.userId() > 0
+            || !settings.displayName().isEmpty();
+        if (!storageWarning.isEmpty() && hadKnownUser) {
+            statusBar()->showMessage(
+                tr("Could not load saved session: %1").arg(storageWarning), 9000);
+        }
+        QTimer::singleShot(200, this, [this] { showLoginDialog(); });
+        return;
+    }
+
+    if (!storageWarning.isEmpty()) {
+        const QString warning = storageWarning;
+        QTimer::singleShot(0, this, [this, warning] {
+            statusBar()->showMessage(
+                tr("Could not save session securely: %1").arg(warning), 9000);
+        });
+    }
+
+    m_backend->restoreSession(stored.token, stored.refreshToken, stored.expiresAt);
+    if (!stored.refreshToken.isEmpty()
+        && (stored.expiresAt <= 0
+            || QDateTime::currentSecsSinceEpoch() + 60 >= stored.expiresAt)) {
         m_restoringSessionRefresh = true;
+        m_restorePending = true;
         statusBar()->showMessage(tr("Refreshing session..."));
         m_backend->refreshAuth();
         return;
     }
 
+    m_restorePending = false;
     continueRestoredSession();
 }
 
 void MainWindow::continueRestoredSession()
 {
+    m_restorePending = false;
+    m_signedIn = true;
+    updateAuthActions();
+
     if (AppSettings::instance().userId() == 0)
         m_backend->getUser();  // userLoaded will call m_library->refresh()
     else
@@ -624,6 +806,152 @@ void MainWindow::continueRestoredSession()
     const QString name = AppSettings::instance().displayName();
     statusBar()->showMessage(tr("Signed in as %1").arg(
         name.isEmpty() ? AppSettings::instance().userEmail() : name));
+}
+
+void MainWindow::handleAuthRefreshSuccess(const QString &token,
+                                          const QString &refreshToken,
+                                          qint64 expiresAt)
+{
+    if (m_rememberLogin)
+        persistStoredAuth(token, refreshToken, expiresAt);
+
+    if (!m_restoringSessionRefresh)
+        return;
+    m_restoringSessionRefresh = false;
+    m_restorePending = false;
+    continueRestoredSession();
+}
+
+void MainWindow::handleAuthRefreshFailed(const QString &error)
+{
+    if (m_restoringSessionRefresh && m_restorePending) {
+        statusBar()->showMessage(
+            tr("Couldn't refresh session: %1. Retrying…").arg(error), 8000);
+        QTimer::singleShot(15000, this, [this] {
+            if (!m_restoringSessionRefresh || !m_restorePending)
+                return;
+            statusBar()->showMessage(tr("Refreshing session..."));
+            m_backend->refreshAuth();
+        });
+        return;
+    }
+    statusBar()->showMessage(tr("Couldn't refresh session: %1").arg(error), 8000);
+}
+
+void MainWindow::handleAuthExpired(const QString &reason)
+{
+    m_restoringSessionRefresh = false;
+    m_restorePending = false;
+    clearStoredAuth(false);
+    AppSettings &settings = AppSettings::instance();
+    settings.setDisplayName(QString());
+    settings.setUserId(0);
+    m_signedIn = false;
+    updateAuthActions();
+    clearUserData();
+    statusBar()->showMessage(tr("Session expired: %1").arg(reason), 6000);
+
+    const QString message = tr("Your session expired. Please sign in again.");
+    QTimer::singleShot(0, this, [this, message] {
+        openLoginDialog(message);
+    });
+}
+
+void MainWindow::persistStoredAuth(const QString &token,
+                                   const QString &refreshToken,
+                                   qint64 expiresAt)
+{
+    AppSettings::instance().clearStoredAuthTokens();
+    if (!m_rememberLogin) {
+        clearStoredAuth(false);
+        return;
+    }
+    if (token.isEmpty() && refreshToken.isEmpty())
+        return;
+
+    StoredAuthCredentials credentials;
+    credentials.token = token;
+    credentials.refreshToken = refreshToken;
+    credentials.expiresAt = expiresAt;
+    QString error;
+    if (!m_backend->storeStoredAuth(credentials, &error)) {
+        const QString message = tr("Could not save session securely: %1").arg(error);
+        QTimer::singleShot(0, this, [this, message] {
+            statusBar()->showMessage(message, 8000);
+        });
+    }
+}
+
+void MainWindow::clearStoredAuth(bool reportErrors)
+{
+    AppSettings::instance().clearStoredAuthTokens();
+    QString error;
+    if (!m_backend->deleteStoredAuth(&error) && reportErrors && !error.isEmpty()) {
+        const QString message = tr("Could not remove saved session: %1").arg(error);
+        QTimer::singleShot(0, this, [this, message] {
+            statusBar()->showMessage(message, 7000);
+        });
+    }
+}
+
+void MainWindow::updateAuthActions()
+{
+    if (m_signInAction)
+        m_signInAction->setEnabled(!m_signedIn);
+    if (m_signOutAction)
+        m_signOutAction->setEnabled(m_signedIn);
+}
+
+void MainWindow::clearUserData()
+{
+    m_backend->invalidatePendingNavigation();
+    m_playbackController->stop();
+    m_queue->clear();
+    m_library->clearUserData();
+
+    m_favTrackIds.clear();
+    m_favAlbumIds.clear();
+    m_favArtistIds.clear();
+    m_toolBar->setFavTrackIds({});
+    m_queuePanel->setFavTrackIds({});
+    m_contextView->setFavTrackIds({});
+    m_contextView->clearTrack();
+    m_content->tracksList()->setFavTrackIds({});
+    m_content->artistView()->setFavTrackIds({});
+    m_content->artistView()->setPlayingTrackId(0);
+    m_sidePanel->searchTab()->setFavTrackIds({});
+    m_sidePanel->searchTab()->clearResults();
+    m_content->setFavAlbumIds({});
+    m_content->setFavArtistIds({});
+
+    m_showFavTracksOnLoad = false;
+    m_showFavAlbumsOnLoad = false;
+    m_showFavArtistsOnLoad = false;
+    m_pendingRestoreTrackId = 0;
+    m_pendingRestoreScroll = 0;
+    m_navHistory.clear();
+    m_forwardHistory.clear();
+    m_currentNav = NavEntry{};
+    updateNavigationActions();
+    m_content->showWelcome();
+}
+
+void MainWindow::signOut()
+{
+    m_backend->invalidatePendingNavigation();
+    clearStoredAuth(true);
+    m_backend->logout();
+    m_restoringSessionRefresh = false;
+    m_restorePending = false;
+    m_signedIn = false;
+    updateAuthActions();
+
+    AppSettings &settings = AppSettings::instance();
+    settings.setDisplayName(QString());
+    settings.setUserId(0);
+    clearUserData();
+    statusBar()->showMessage(tr("Signed out"), 3000);
+    openLoginDialog();
 }
 
 // ---- slots ----
@@ -640,6 +968,7 @@ void MainWindow::resetLayout()
         return;
 
     AppSettings::instance().clearWindowLayout();
+    m_dockSizes.clear();
 
     resize(defaultSize());
     if (!m_defaultWindowState.isEmpty())
@@ -651,11 +980,24 @@ void MainWindow::resetLayout()
 
 void MainWindow::showLoginDialog()
 {
+    openLoginDialog();
+}
+
+void MainWindow::openLoginDialog(const QString &message)
+{
+    if (m_loginDialogOpen)
+        return;
+    m_loginDialogOpen = true;
+
     auto *dlg = new LoginDialog(this);
     dlg->setAttribute(Qt::WA_DeleteOnClose);
+    if (!message.isEmpty())
+        dlg->setError(message);
 
     connect(dlg, &LoginDialog::loginRequested,
             this, [this, dlg](const QString &email, const QString &password) {
+        m_rememberLogin = dlg->remember();
+        AppSettings::instance().setRememberLogin(m_rememberLogin);
         dlg->setBusy(true);
         m_backend->login(email, password);
     });
@@ -667,6 +1009,7 @@ void MainWindow::showLoginDialog()
     });
 
     dlg->exec();
+    m_loginDialogOpen = false;
 }
 
 void MainWindow::showSettingsDialog()
@@ -678,19 +1021,28 @@ void MainWindow::showSettingsDialog()
 
 void MainWindow::onLoginSuccess(const QString &token, const QString &refreshToken, qint64 expiresAt, const QJsonObject &user)
 {
-    AppSettings::instance().setAuthToken(token);
-    AppSettings::instance().setAuthRefreshToken(refreshToken);
-    AppSettings::instance().setAuthExpiresAt(expiresAt);
+    m_restoringSessionRefresh = false;
+    m_restorePending = false;
+    m_signedIn = true;
+    updateAuthActions();
+
+    AppSettings &settings = AppSettings::instance();
+    if (m_rememberLogin)
+        persistStoredAuth(token, refreshToken, expiresAt);
+    else
+        clearStoredAuth(false);
+
     const QString displayName = user["display_name"].toString();
     const QString email       = user["email"].toString();
-    AppSettings::instance().setDisplayName(displayName);
-    AppSettings::instance().setUserEmail(email);
+    settings.setDisplayName(displayName);
+    settings.setUserEmail(email);
     const qint64 userId = static_cast<qint64>(user["id"].toDouble());
     if (userId > 0)
-        AppSettings::instance().setUserId(userId);
+        settings.setUserId(userId);
     statusBar()->showMessage(tr("Signed in as %1").arg(
         displayName.isEmpty() ? email : displayName));
     m_library->refresh();
+    m_backend->getFavTracks();
     m_backend->getFavAlbums();
     m_backend->getFavArtists();
 }
@@ -702,9 +1054,10 @@ void MainWindow::onLoginError(const QString &error)
 
 void MainWindow::onTrackChanged(const QJsonObject &track)
 {
-    // Update playing row highlight in the track list
+    // Update playing row highlight in the track lists
     const qint64 id = static_cast<qint64>(track["id"].toDouble());
     m_content->tracksList()->setPlayingTrackId(id);
+    m_content->artistView()->setPlayingTrackId(id);
 
     // Update status bar with track name
     const QString title  = track["title"].toString();
@@ -745,9 +1098,11 @@ void MainWindow::onFavTracksLoaded(const QJsonObject &result)
         if (id > 0) m_favTrackIds.insert(id);
     }
     m_content->tracksList()->setFavTrackIds(m_favTrackIds);
+    m_content->artistView()->setFavTrackIds(m_favTrackIds);
     m_toolBar->setFavTrackIds(m_favTrackIds);
     m_queuePanel->setFavTrackIds(m_favTrackIds);
     m_contextView->setFavTrackIds(m_favTrackIds);
+    m_sidePanel->searchTab()->setFavTrackIds(m_favTrackIds);
 
     // Only navigate to the fav tracks page if the user explicitly requested it
     if (m_showFavTracksOnLoad) {
@@ -755,6 +1110,15 @@ void MainWindow::onFavTracksLoaded(const QJsonObject &result)
         const int libraryWidth = currentLibraryDockWidth();
         m_content->showFavTracks(result);
         restoreLibraryDockWidth(libraryWidth);
+        const qint64 restoreTrackId = m_pendingRestoreTrackId;
+        const int restoreScroll = m_pendingRestoreScroll;
+        m_pendingRestoreTrackId = 0;
+        m_pendingRestoreScroll = 0;
+        if (restoreTrackId > 0 || restoreScroll > 0) {
+            QTimer::singleShot(0, this, [this, restoreTrackId, restoreScroll] {
+                m_content->tracksList()->restoreViewState(restoreTrackId, restoreScroll);
+            });
+        }
         statusBar()->showMessage(
             tr("%1 favorite tracks").arg(result["total"].toInt()), 4000);
     }
@@ -810,10 +1174,23 @@ void MainWindow::onFavArtistsLoaded(const QJsonObject &result)
 
 void MainWindow::onAlbumLoaded(const QJsonObject &album)
 {
+    const QString albumId = album["id"].toString();
+    if (m_currentNav.type != NavType::Album || m_currentNav.id != albumId)
+        return;
+
     const int libraryWidth = currentLibraryDockWidth();
 
     m_content->showAlbum(album);
     restoreLibraryDockWidth(libraryWidth);
+    if (m_pendingRestoreTrackId > 0 || m_pendingRestoreScroll > 0) {
+        const qint64 restoreTrackId = m_pendingRestoreTrackId;
+        const int restoreScroll = m_pendingRestoreScroll;
+        m_pendingRestoreTrackId = 0;
+        m_pendingRestoreScroll = 0;
+        QTimer::singleShot(0, this, [this, restoreTrackId, restoreScroll] {
+            m_content->tracksList()->restoreViewState(restoreTrackId, restoreScroll);
+        });
+    }
 
     statusBar()->showMessage(
         tr("Album: %1").arg(album["title"].toString()), 4000);
@@ -821,23 +1198,40 @@ void MainWindow::onAlbumLoaded(const QJsonObject &album)
 
 void MainWindow::onArtistLoaded(const QJsonObject &artist)
 {
+    const qint64 artistId = static_cast<qint64>(artist["id"].toDouble());
+    if (m_currentNav.type != NavType::Artist || m_currentNav.numericId != artistId)
+        return;
+
     const int libraryWidth = currentLibraryDockWidth();
 
     m_content->showArtist(artist);
     restoreLibraryDockWidth(libraryWidth);
 
-    // Fire release requests only after the artist page is shown — avoids the
-    // race where a fast-responding release request arrives before setArtist()
-    // clears the sections, causing setArtist() to wipe out the data.
-    const qint64 artistId = static_cast<qint64>(artist["id"].toDouble());
+    const QString restoreFilter = m_pendingRestoreArtistFilter;
+    const int restoreScroll = m_pendingRestoreArtistScroll;
+    m_pendingRestoreArtistFilter.clear();
+    m_pendingRestoreArtistScroll = 0;
+    if (!restoreFilter.isEmpty() || restoreScroll > 0)
+        m_content->artistView()->restoreViewState(restoreFilter, restoreScroll);
+
+    // Fire release requests after the artist page is shown so setArtist()
+    // cannot clear already-arrived pages.
     for (const char *type : {"album", "epSingle", "live", "compilation"})
-        m_backend->getArtistReleases(artistId, QString::fromLatin1(type));
+        m_backend->getArtistReleases(artistId, QString::fromLatin1(type), 50, 0);
+    const QJsonValue nameVal = artist["name"];
+    const QString artistName = nameVal.isObject()
+        ? nameVal.toObject()["display"].toString()
+        : nameVal.toString();
     statusBar()->showMessage(
-        tr("Artist: %1").arg(artist["name"].toObject()["display"].toString()), 4000);
+        tr("Artist: %1").arg(artistName), 4000);
 }
 
 void MainWindow::onPlaylistLoaded(const QJsonObject &playlist)
 {
+    const qint64 id = static_cast<qint64>(playlist["id"].toDouble());
+    if (m_currentNav.type != NavType::Playlist || m_currentNav.numericId != id)
+        return;
+
     const bool fullLoad = playlist["full_load"].toBool(false);
     const int trackOffset = playlist["tracks"].toObject()["offset"].toInt(0);
     if (!fullLoad && trackOffset > 0) {
@@ -845,7 +1239,6 @@ void MainWindow::onPlaylistLoaded(const QJsonObject &playlist)
         return;
     }
 
-    const qint64 id = static_cast<qint64>(playlist["id"].toDouble());
     const qint64 ownerId = static_cast<qint64>(playlist["owner"].toObject()["id"].toDouble());
     const qint64 myId = AppSettings::instance().userId();
     const bool isOwned = (myId > 0 && ownerId == myId);
@@ -862,6 +1255,15 @@ void MainWindow::onPlaylistLoaded(const QJsonObject &playlist)
 
     m_content->showPlaylist(playlist, isFollowed, isOwned);
     restoreLibraryDockWidth(libraryWidth);
+    if (m_pendingRestoreTrackId > 0 || m_pendingRestoreScroll > 0) {
+        const qint64 restoreTrackId = m_pendingRestoreTrackId;
+        const int restoreScroll = m_pendingRestoreScroll;
+        m_pendingRestoreTrackId = 0;
+        m_pendingRestoreScroll = 0;
+        QTimer::singleShot(0, this, [this, restoreTrackId, restoreScroll] {
+            m_content->tracksList()->restoreViewState(restoreTrackId, restoreScroll);
+        });
+    }
 
     statusBar()->showMessage(
         tr("Playlist: %1").arg(playlist["name"].toString()), 4000);
@@ -889,12 +1291,14 @@ void MainWindow::onPlayTrackRequested(qint64 trackId)
 
 void MainWindow::onSearchAlbumSelected(const QString &albumId)
 {
+    navigateTo({NavType::Album, albumId, 0});
     m_backend->getAlbum(albumId);
     statusBar()->showMessage(tr("Loading album…"));
 }
 
 void MainWindow::onSearchArtistSelected(qint64 artistId)
 {
+    navigateTo({NavType::Artist, {}, artistId});
     m_backend->getArtist(artistId);
     statusBar()->showMessage(tr("Loading artist…"));
 }
@@ -910,17 +1314,195 @@ void MainWindow::onPlaylistCreated(const QJsonObject &playlist)
     statusBar()->showMessage(tr("Playlist '%1' created").arg(name), 4000);
     // Open the new playlist immediately
     const qint64 id = static_cast<qint64>(playlist["id"].toDouble());
-    if (id > 0)
+    if (id > 0) {
+        navigateTo({NavType::Playlist, {}, id});
         m_backend->getPlaylist(id);
+    }
 }
 
 void MainWindow::onUserPlaylistsChanged(const QVector<QPair<qint64, QString>> &playlists)
 {
     m_userPlaylists = playlists;
     m_content->tracksList()->setUserPlaylists(playlists);
+    m_content->artistView()->setUserPlaylists(playlists);
     m_sidePanel->searchTab()->setUserPlaylists(playlists);
     m_toolBar->setUserPlaylists(playlists);
     m_queuePanel->setUserPlaylists(playlists);
+}
+
+void MainWindow::captureNavState(NavEntry &entry) const
+{
+    if (entry.type == NavType::Album
+        || entry.type == NavType::Playlist
+        || entry.type == NavType::FavTracks) {
+        entry.selectedTrackId = m_content->tracksList()->selectedTrackId();
+        entry.scrollPosition = m_content->tracksList()->verticalScrollPosition();
+    } else if (entry.type == NavType::Artist) {
+        entry.artistFilter = m_content->artistView()->currentFilter();
+        entry.scrollPosition = m_content->artistView()->verticalScrollPosition();
+    }
+}
+
+void MainWindow::navigateTo(NavEntry entry)
+{
+    // Any in-flight album/artist/playlist load is stale once we navigate.
+    m_backend->invalidatePendingNavigation();
+
+    const bool same = m_currentNav.type == entry.type
+        && m_currentNav.id == entry.id
+        && m_currentNav.numericId == entry.numericId;
+    if (!same) {
+        NavEntry previous = m_currentNav;
+        captureNavState(previous);
+        m_navHistory.append(previous);
+        m_forwardHistory.clear();
+        m_currentNav = entry;
+    }
+    m_pendingRestoreTrackId = 0;
+    m_pendingRestoreScroll = 0;
+    m_pendingRestoreArtistFilter.clear();
+    m_pendingRestoreArtistScroll = 0;
+    if (entry.type != NavType::FavTracks) m_showFavTracksOnLoad = false;
+    if (entry.type != NavType::FavAlbums) m_showFavAlbumsOnLoad = false;
+    if (entry.type != NavType::FavArtists) m_showFavArtistsOnLoad = false;
+    updateNavigationActions();
+}
+
+void MainWindow::updateNavigationActions()
+{
+    if (!m_toolBar)
+        return;
+    m_toolBar->setBackEnabled(!m_navHistory.isEmpty());
+    m_toolBar->setForwardEnabled(!m_forwardHistory.isEmpty());
+}
+
+void MainWindow::goBack()
+{
+    if (m_navHistory.isEmpty())
+        return;
+    NavEntry leaving = m_currentNav;
+    captureNavState(leaving);
+    m_forwardHistory.append(leaving);
+    const NavEntry entry = m_navHistory.takeLast();
+    m_backend->invalidatePendingNavigation();
+    m_currentNav = entry;
+    updateNavigationActions();
+    restoreNav(entry);
+}
+
+void MainWindow::goForward()
+{
+    if (m_forwardHistory.isEmpty())
+        return;
+    NavEntry leaving = m_currentNav;
+    captureNavState(leaving);
+    m_navHistory.append(leaving);
+    const NavEntry entry = m_forwardHistory.takeLast();
+    m_backend->invalidatePendingNavigation();
+    m_currentNav = entry;
+    updateNavigationActions();
+    restoreNav(entry);
+}
+
+void MainWindow::restoreNav(const NavEntry &entry)
+{
+    m_showFavTracksOnLoad = false;
+    m_showFavAlbumsOnLoad = false;
+    m_showFavArtistsOnLoad = false;
+    m_pendingRestoreTrackId = entry.selectedTrackId;
+    m_pendingRestoreScroll = entry.scrollPosition;
+    m_pendingRestoreArtistFilter = entry.type == NavType::Artist
+        ? entry.artistFilter : QString();
+    m_pendingRestoreArtistScroll = entry.type == NavType::Artist
+        ? entry.scrollPosition : 0;
+
+    const int libraryWidth = currentLibraryDockWidth();
+    switch (entry.type) {
+    case NavType::Welcome:
+        m_content->showWelcome();
+        restoreLibraryDockWidth(libraryWidth);
+        statusBar()->showMessage(tr("Ready"));
+        break;
+    case NavType::Album:
+        m_backend->getAlbum(entry.id);
+        statusBar()->showMessage(tr("Loading album…"));
+        break;
+    case NavType::Playlist:
+        m_backend->getPlaylist(entry.numericId);
+        statusBar()->showMessage(tr("Loading playlist…"));
+        break;
+    case NavType::Artist:
+        m_backend->getArtist(entry.numericId);
+        statusBar()->showMessage(tr("Loading artist…"));
+        break;
+    case NavType::FavTracks:
+        m_showFavTracksOnLoad = true;
+        m_backend->getFavTracks();
+        statusBar()->showMessage(tr("Loading favorite tracks…"));
+        break;
+    case NavType::FavAlbums:
+        m_showFavAlbumsOnLoad = true;
+        m_backend->getFavAlbums();
+        statusBar()->showMessage(tr("Loading favorite albums…"));
+        break;
+    case NavType::FavArtists:
+        m_showFavArtistsOnLoad = true;
+        m_backend->getFavArtists();
+        statusBar()->showMessage(tr("Loading favorite artists…"));
+        break;
+    case NavType::Genres:
+        m_content->showGenreBrowser();
+        restoreLibraryDockWidth(libraryWidth);
+        statusBar()->showMessage(tr("Browse Genres"));
+        break;
+    case NavType::Playlists:
+        m_content->showPlaylistBrowser();
+        restoreLibraryDockWidth(libraryWidth);
+        statusBar()->showMessage(tr("Browse Playlists"));
+        break;
+    }
+}
+
+void MainWindow::setTrackFavorite(qint64 trackId, bool favorite)
+{
+    if (trackId <= 0)
+        return;
+    if (favorite) {
+        m_backend->addFavTrack(trackId);
+        m_favTrackIds.insert(trackId);
+        m_toolBar->addFavTrackId(trackId);
+        m_queuePanel->addFavTrackId(trackId);
+        m_contextView->addFavTrackId(trackId);
+        m_content->tracksList()->addFavTrackId(trackId);
+        m_content->artistView()->addFavTrackId(trackId);
+        statusBar()->showMessage(tr("Added track to favorites"), 3000);
+    } else {
+        m_backend->removeFavTrack(trackId);
+        m_favTrackIds.remove(trackId);
+        m_toolBar->removeFavTrackId(trackId);
+        m_queuePanel->removeFavTrackId(trackId);
+        m_contextView->removeFavTrackId(trackId);
+        m_content->tracksList()->removeFavTrackId(trackId);
+        m_content->artistView()->removeFavTrackId(trackId);
+        statusBar()->showMessage(tr("Removed track from favorites"), 3000);
+    }
+    m_sidePanel->searchTab()->setFavTrackIds(m_favTrackIds);
+}
+
+void MainWindow::setAlbumFavorite(const QString &albumId, bool favorite)
+{
+    if (albumId.isEmpty())
+        return;
+    if (favorite) {
+        m_backend->addFavAlbum(albumId);
+        m_favAlbumIds.insert(albumId);
+        statusBar()->showMessage(tr("Added album to favorites"), 3000);
+    } else {
+        m_backend->removeFavAlbum(albumId);
+        m_favAlbumIds.remove(albumId);
+        statusBar()->showMessage(tr("Removed album from favorites"), 3000);
+    }
+    m_content->setFavAlbumIds(m_favAlbumIds);
 }
 
 void MainWindow::onDownloadStarted(const QJsonObject &info)

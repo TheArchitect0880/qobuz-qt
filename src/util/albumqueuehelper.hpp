@@ -18,8 +18,12 @@ public:
     explicit AlbumQueueHelper(QobuzBackend *backend, PlayQueue *queue, QObject *parent = nullptr)
         : QObject(parent), m_backend(backend), m_queue(queue)
     {
-        connect(m_backend, &QobuzBackend::albumLoaded, this, [this](const QJsonObject &album) {
+        connect(m_backend, &QobuzBackend::albumLookupLoaded, this, [this](const QJsonObject &album) {
             if (m_pendingId.isEmpty()) return;
+            const quint64 responseRequest = static_cast<quint64>(album["_request_id"].toDouble());
+            if (m_pendingRequestId != 0 && responseRequest != 0
+                && responseRequest != m_pendingRequestId)
+                return;
             QString id = album["id"].toString();
             if (id.isEmpty() && album["id"].isDouble())
                 id = QString::number(static_cast<qint64>(album["id"].toDouble()));
@@ -45,6 +49,7 @@ public:
                 }
             }
             m_pendingId.clear();
+            m_pendingRequestId = 0;
         });
     }
 
@@ -53,7 +58,7 @@ public:
         m_pendingId = albumId;
         m_pendingAction = action;
         m_pendingContextGeneration = m_queue->contextGeneration();
-        m_backend->getAlbum(albumId);
+        m_pendingRequestId = m_backend->getAlbum(albumId, /*background=*/true);
     }
 
 private:
@@ -62,4 +67,5 @@ private:
     QString m_pendingId;
     Action m_pendingAction = AddToQueue;
     quint64 m_pendingContextGeneration = 0;
+    quint64 m_pendingRequestId = 0;
 };

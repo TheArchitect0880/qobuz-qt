@@ -132,11 +132,17 @@ public:
         QObject::connect(m_nam, &QNetworkAccessManager::finished,
                 [this](QNetworkReply *reply) {
             reply->deleteLater();
-            if (reply->error() != QNetworkReply::NoError)
+            if (reply->url().toString() != m_currentArtUrl)
                 return;
+            if (reply->error() != QNetworkReply::NoError) {
+                m_art->setPixmap(QPixmap());
+                return;
+            }
             QPixmap pix;
             if (pix.loadFromData(reply->readAll()))
                 m_art->setPixmap(pix);
+            else
+                m_art->setPixmap(QPixmap());
         });
     }
 
@@ -217,10 +223,12 @@ public:
         const QJsonArray imgs    = playlist["images"].toArray();
         const QJsonArray &best   = !imgs300.isEmpty() ? imgs300
                                  : !imgs150.isEmpty() ? imgs150 : imgs;
-        if (!best.isEmpty())
+        if (!best.isEmpty()) {
             fetchUrl(best.first().toString());
-        else
+        } else {
+            m_currentArtUrl.clear();
             m_art->setPixmap(QPixmap());
+        }
 
         m_downloadBtn->setText(tr("Download Playlist"));
         m_downloadBtn->setEnabled(m_playlistId > 0);
@@ -265,12 +273,14 @@ private:
     void fetchUrl(const QString &url)
     {
         if (url.isEmpty()) {
+            m_currentArtUrl.clear();
             m_art->setPixmap(QPixmap());
             return;
         }
         if (url == m_currentArtUrl)
             return;
         m_currentArtUrl = url;
+        m_art->setPixmap(QPixmap());
         m_nam->get(QNetworkRequest(QUrl(url)));
     }
 

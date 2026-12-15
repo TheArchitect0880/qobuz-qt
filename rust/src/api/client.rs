@@ -2,10 +2,12 @@ use anyhow::{bail, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cbc::cipher::{block_padding::NoPadding, BlockDecryptMut, KeyIvInit};
 use hkdf::Hkdf;
-use reqwest::Client;
+use reqwest::header::{HeaderValue, AUTHORIZATION};
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde_json::Value;
 use sha2::Sha256;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::models::*;
 
@@ -16,18 +18,117 @@ const APP_VERSION: &str = "9.7.0.3";
 pub const DEFAULT_APP_ID: &str = "312369995";
 pub const DEFAULT_APP_SECRET: &str = "e79f8b9be485692b0e5f9dd895826368";
 
-pub struct QobuzClient {
-    http: Client,
-    pub auth_token: Option<String>,
+const SESSION_EXPIRED_MESSAGE: &str = "Session expired. Please sign in again.";
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthEvent {
+    Refreshed {
+        token: String,
+        refresh_token: String,
+        expires_at: u64,
+    },
+    Expired {
+        message: String,
+    },
+    RefreshFailed {
+        message: String,
+    },
+}
+
+pub type AuthNotifier = Arc<dyn Fn(AuthEvent) + Send + Sync>;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct SessionExpiredError(pub String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct AuthRefreshError(pub String);
+
+#[derive(Default)]
+struct AuthState {
+    access_token: Option<String>,
     refresh_token: Option<String>,
-    auth_expires_at: Option<u64>,
+    expires_at: Option<u64>,
+    /// Set after a terminal auth failure; cleared by login/restore/logout.
+    expired: bool,
+    last_refresh_failure: Option<(Instant, String)>,
     /// Playback session ID from POST /session/start — sent as X-Session-Id for /file/url.
     session_id: Option<String>,
     session_expires_at: Option<u64>,
     /// `infos` field from the session/start response — used to derive the KEK for track key unwrapping.
     session_infos: Option<String>,
+}
+
+impl AuthState {
+    fn clear_session(&mut self) {
+        self.session_id = None;
+        self.session_expires_at = None;
+        self.session_infos = None;
+    }
+
+    fn clear_tokens(&mut self) {
+        self.access_token = None;
+        self.refresh_token = None;
+        self.expires_at = None;
+        self.last_refresh_failure = None;
+        self.clear_session();
+    }
+}
+
+pub struct QobuzClient {
+    http: Client,
+    auth: tokio::sync::Mutex<AuthState>,
+    auth_notifier: Option<AuthNotifier>,
+    base_url: String,
     app_id: String,
     app_secret: String,
+    refresh_cooldown: Duration,
+}
+
+/// Request builder that always goes through the auth/refresh pipeline on send.
+struct AuthorizedRequest<'a> {
+    client: &'a QobuzClient,
+    builder: RequestBuilder,
+}
+
+impl AuthorizedRequest<'_> {
+    fn query<T: serde::Serialize + ?Sized>(self, query: &T) -> Self {
+        Self {
+            builder: self.builder.query(query),
+            ..self
+        }
+    }
+
+    fn json<T: serde::Serialize + ?Sized>(self, json: &T) -> Self {
+        Self {
+            builder: self.builder.json(json),
+            ..self
+        }
+    }
+
+    fn form<T: serde::Serialize + ?Sized>(self, form: &T) -> Self {
+        Self {
+            builder: self.builder.form(form),
+            ..self
+        }
+    }
+
+    async fn send(self) -> Result<Response> {
+        self.client.send_authorized(self.builder).await
+    }
+}
+
+pub fn sanitize_reqwest_error(err: reqwest::Error) -> anyhow::Error {
+    anyhow::Error::new(err.without_url())
+}
+
+/// True when a request failed because the session expired or could not be
+/// refreshed (as opposed to a per-track failure).
+pub fn is_auth_failure(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<SessionExpiredError>().is_some()
+        || err.downcast_ref::<AuthRefreshError>().is_some()
 }
 
 // ── qbz-1 key derivation helpers ─────────────────────────────────────────────
@@ -100,6 +201,8 @@ impl QobuzClient {
 
         let http = Client::builder()
             .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
             .default_headers({
                 let mut h = reqwest::header::HeaderMap::new();
                 h.insert("X-App-Id", app_id.parse()?);
@@ -113,19 +216,48 @@ impl QobuzClient {
 
         Ok(Self {
             http,
-            auth_token: None,
-            refresh_token: None,
-            auth_expires_at: None,
-            session_id: None,
-            session_expires_at: None,
-            session_infos: None,
+            auth: tokio::sync::Mutex::new(AuthState::default()),
+            auth_notifier: None,
+            base_url: BASE_URL.to_string(),
             app_id,
             app_secret,
+            refresh_cooldown: REFRESH_COOLDOWN,
         })
     }
 
+    #[cfg(test)]
+    pub fn new_for_test(base_url: &str, notifier: AuthNotifier) -> Result<Self> {
+        let mut client = Self::new_with_config(None, None)?;
+        client.base_url = base_url.to_string();
+        client.auth_notifier = Some(notifier);
+        client.refresh_cooldown = Duration::ZERO;
+        Ok(client)
+    }
+
+    pub fn set_auth_notifier(&mut self, notifier: AuthNotifier) {
+        self.auth_notifier = Some(notifier);
+    }
+
+    fn notify_auth(&self, event: AuthEvent) {
+        if let Some(notifier) = &self.auth_notifier {
+            notifier(event);
+        }
+    }
+
+    fn non_empty(value: Option<String>) -> Option<String> {
+        value
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
     pub fn set_auth_token(&mut self, token: String) {
-        self.auth_token = Some(token);
+        let state = self.auth.get_mut();
+        state.access_token = Self::non_empty(Some(token));
+        state.refresh_token = None;
+        state.expires_at = None;
+        state.expired = false;
+        state.last_refresh_failure = None;
+        state.clear_session();
     }
 
     pub fn set_auth_state(
@@ -134,19 +266,27 @@ impl QobuzClient {
         refresh_token: Option<String>,
         auth_expires_at: Option<u64>,
     ) {
-        self.auth_token = access_token;
-        self.refresh_token = refresh_token;
-        self.auth_expires_at = auth_expires_at.filter(|ts| *ts > 0);
-        self.session_id = None;
-        self.session_expires_at = None;
-        self.session_infos = None;
+        let state = self.auth.get_mut();
+        state.access_token = Self::non_empty(access_token);
+        state.refresh_token = Self::non_empty(refresh_token);
+        state.expires_at = auth_expires_at.filter(|ts| *ts > 0);
+        state.expired = false;
+        state.last_refresh_failure = None;
+        state.clear_session();
     }
 
-    pub fn auth_state(&self) -> (Option<String>, Option<String>, Option<u64>) {
+    pub fn clear_auth_state(&mut self) {
+        let state = self.auth.get_mut();
+        state.clear_tokens();
+        state.expired = false;
+    }
+
+    pub fn auth_state(&mut self) -> (Option<String>, Option<String>, Option<u64>) {
+        let state = self.auth.get_mut();
         (
-            self.auth_token.clone(),
-            self.refresh_token.clone(),
-            self.auth_expires_at,
+            state.access_token.clone(),
+            state.refresh_token.clone(),
+            state.expires_at,
         )
     }
 
@@ -172,16 +312,18 @@ impl QobuzClient {
     }
 
     fn url(&self, method: &str) -> String {
-        format!("{}{}", BASE_URL, method)
+        format!("{}{}", self.base_url, method)
     }
 
-    fn auth_expires_at_from_oauth(oauth: &OAuthDto) -> Option<u64> {
-        oauth.expires_in.map(|expires_in| Self::ts() + expires_in.max(0) as u64)
+    fn expires_at_from_seconds(expires_in: Option<i64>) -> Option<u64> {
+        expires_in
+            .filter(|seconds| *seconds > 0)
+            .map(|seconds| Self::ts().saturating_add(seconds as u64))
     }
 
-    async fn check_response(resp: reqwest::Response) -> Result<Value> {
+    async fn check_response(resp: Response) -> Result<Value> {
         let status = resp.status();
-        let body: Value = resp.json().await?;
+        let body: Value = resp.json().await.map_err(sanitize_reqwest_error)?;
         if !status.is_success() {
             let msg = body
                 .get("message")
@@ -192,31 +334,290 @@ impl QobuzClient {
         Ok(body)
     }
 
-    fn post_request(&self, method: &str) -> reqwest::RequestBuilder {
-        let mut builder = self.http.post(self.url(method));
-        builder = builder.query(&[("app_id", self.app_id.as_str())]);
-        if let Some(token) = &self.auth_token {
-            builder = builder.header("Authorization", format!("Bearer {}", token));
+    fn post_request(&self, method: &str) -> AuthorizedRequest<'_> {
+        let builder = self
+            .http
+            .post(self.url(method))
+            .query(&[("app_id", self.app_id.as_str())]);
+        AuthorizedRequest {
+            client: self,
+            builder,
         }
-        builder
     }
 
-    fn get_request(&self, method: &str) -> reqwest::RequestBuilder {
-        let mut builder = self.http.get(self.url(method));
-        builder = builder.query(&[("app_id", self.app_id.as_str())]);
-        if let Some(token) = &self.auth_token {
-            builder = builder.header("Authorization", format!("Bearer {}", token));
+    fn get_request(&self, method: &str) -> AuthorizedRequest<'_> {
+        let builder = self
+            .http
+            .get(self.url(method))
+            .query(&[("app_id", self.app_id.as_str())]);
+        AuthorizedRequest {
+            client: self,
+            builder,
         }
-        if let Some(sid) = &self.session_id {
-            builder = builder.header("X-Session-Id", sid.as_str());
+    }
+
+    fn build_authorized_request(
+        &self,
+        mut builder: RequestBuilder,
+        token: Option<&str>,
+    ) -> Result<reqwest::Request> {
+        if let Some(token) = token.filter(|token| !token.is_empty()) {
+            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| anyhow::anyhow!("saved access token is not a valid header value"))?;
+            value.set_sensitive(true);
+            builder = builder.header(AUTHORIZATION, value);
         }
-        builder
+        builder.build().map_err(sanitize_reqwest_error)
+    }
+
+    async fn execute_request(&self, request: reqwest::Request) -> Result<Response> {
+        self.http
+            .execute(request)
+            .await
+            .map_err(sanitize_reqwest_error)
+    }
+
+    async fn has_auth_tokens(&self) -> bool {
+        let state = self.auth.lock().await;
+        state.access_token.is_some() || state.refresh_token.is_some()
+    }
+
+    fn record_refresh_failure(&self, state: &mut AuthState, message: String) -> anyhow::Error {
+        state.last_refresh_failure = Some((Instant::now(), message.clone()));
+        self.notify_auth(AuthEvent::RefreshFailed {
+            message: message.clone(),
+        });
+        anyhow::Error::new(AuthRefreshError(message))
+    }
+
+    fn expire_session(&self, state: &mut AuthState, message: String) -> anyhow::Error {
+        state.clear_tokens();
+        state.expired = true;
+        self.notify_auth(AuthEvent::Expired {
+            message: message.clone(),
+        });
+        anyhow::Error::new(SessionExpiredError(message))
+    }
+
+    async fn expire_rejected_refreshed_session(&self) -> anyhow::Error {
+        let message = "Qobuz rejected the refreshed session.".to_string();
+        let mut state = self.auth.lock().await;
+        if state.expired || (state.access_token.is_none() && state.refresh_token.is_none()) {
+            return anyhow::Error::new(SessionExpiredError(SESSION_EXPIRED_MESSAGE.to_string()));
+        }
+        self.expire_session(&mut state, message)
+    }
+
+    async fn ensure_valid_auth(&self) -> Result<Option<String>> {
+        let mut state = self.auth.lock().await;
+        if state.expired {
+            return Err(SessionExpiredError(SESSION_EXPIRED_MESSAGE.to_string()).into());
+        }
+
+        let now = Self::ts();
+        let access_missing = state.access_token.is_none();
+        let expired = state
+            .expires_at
+            .is_some_and(|expires_at| now.saturating_add(60) >= expires_at);
+        let needs_refresh = (access_missing && state.refresh_token.is_some()) || expired;
+
+        if needs_refresh {
+            if state.refresh_token.is_some() {
+                if let Some((when, message)) = &state.last_refresh_failure {
+                    if when.elapsed() < self.refresh_cooldown {
+                        return Err(AuthRefreshError(message.clone()).into());
+                    }
+                }
+                self.refresh_locked(&mut state).await?;
+            } else if state.access_token.is_some() && expired {
+                let message = "The saved session expired and cannot be renewed.".to_string();
+                return Err(self.expire_session(&mut state, message));
+            }
+        }
+
+        Ok(state.access_token.clone())
+    }
+
+    async fn refresh_after_unauthorized(&self, used_token: Option<&str>) -> Result<Option<String>> {
+        let mut state = self.auth.lock().await;
+        if state.expired {
+            return Err(SessionExpiredError(SESSION_EXPIRED_MESSAGE.to_string()).into());
+        }
+        if state.access_token.is_none() && state.refresh_token.is_none() {
+            return Err(anyhow::anyhow!("Not signed in"));
+        }
+
+        // A concurrent request may already have rotated the token while this
+        // request was in flight; retry with that token instead of refreshing twice.
+        if let (Some(used), Some(current)) = (used_token, state.access_token.as_deref()) {
+            if used != current {
+                return Ok(Some(current.to_string()));
+            }
+        }
+
+        if state.refresh_token.is_some() {
+            self.refresh_locked(&mut state).await?;
+            return Ok(state.access_token.clone());
+        }
+
+        let message = "Qobuz rejected the saved session.".to_string();
+        Err(self.expire_session(&mut state, message))
+    }
+
+    async fn send_authorized(&self, builder: RequestBuilder) -> Result<Response> {
+        let token = self.ensure_valid_auth().await?;
+        let request = self.build_authorized_request(builder, token.as_deref())?;
+        let retry_request = request.try_clone();
+        let response = self.execute_request(request).await?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+
+        if !self.has_auth_tokens().await {
+            return Ok(response);
+        }
+
+        let new_token = self.refresh_after_unauthorized(token.as_deref()).await?;
+        let mut retry = retry_request
+            .ok_or_else(|| anyhow::anyhow!("could not retry request after token refresh"))?;
+        retry.headers_mut().remove(AUTHORIZATION);
+        if let Some(token) = new_token.filter(|token| !token.is_empty()) {
+            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| anyhow::anyhow!("saved access token is not a valid header value"))?;
+            value.set_sensitive(true);
+            retry.headers_mut().insert(AUTHORIZATION, value);
+        }
+        let response = self.execute_request(retry).await?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Err(self.expire_rejected_refreshed_session().await);
+        }
+        Ok(response)
+    }
+
+    fn oauth_error_detail(status: StatusCode, body: Option<&Value>) -> String {
+        if let Some(body) = body {
+            for key in ["error_description", "message", "error"] {
+                if let Some(value) = body
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    return value.to_string();
+                }
+            }
+        }
+        format!("HTTP {status}")
+    }
+
+    fn refresh_failure_is_terminal(status: StatusCode, body: Option<&Value>) -> bool {
+        if matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            let code = body
+                .and_then(|body| body.get("error"))
+                .and_then(Value::as_str);
+            !matches!(
+                code,
+                Some("invalid_request") | Some("server_error") | Some("temporarily_unavailable")
+            )
+        } else {
+            false
+        }
+    }
+
+    async fn refresh_locked(&self, state: &mut AuthState) -> Result<()> {
+        let Some(existing_refresh_token) = state.refresh_token.clone() else {
+            let message = "No refresh token is available.".to_string();
+            return Err(self.expire_session(state, message));
+        };
+
+        let response = self
+            .http
+            .post(self.url("oauth2/token"))
+            .query(&[("app_id", self.app_id.as_str())])
+            .form(&[
+                ("client_id", self.app_id.as_str()),
+                ("client_secret", self.app_secret.as_str()),
+                ("refresh_token", existing_refresh_token.as_str()),
+                ("grant_type", "refresh_token"),
+            ])
+            .send()
+            .await;
+
+        let response = match response {
+            Ok(response) => response,
+            Err(err) => {
+                let message = format!(
+                    "Could not reach Qobuz to refresh the session: {}",
+                    sanitize_reqwest_error(err)
+                );
+                return Err(self.record_refresh_failure(state, message));
+            }
+        };
+
+        let status = response.status();
+        let body_text = match response.text().await {
+            Ok(text) => text,
+            Err(err) => {
+                let message = format!(
+                    "Could not read the token refresh response: {}",
+                    sanitize_reqwest_error(err)
+                );
+                return Err(self.record_refresh_failure(state, message));
+            }
+        };
+        let body_value: Option<Value> = serde_json::from_str(&body_text).ok();
+
+        if !status.is_success() {
+            let detail = Self::oauth_error_detail(status, body_value.as_ref());
+            if Self::refresh_failure_is_terminal(status, body_value.as_ref()) {
+                let message = format!("Qobuz rejected the session: {detail}");
+                return Err(self.expire_session(state, message));
+            }
+            let message = format!("Could not refresh session: {detail}");
+            return Err(self.record_refresh_failure(state, message));
+        }
+
+        let Some(body_value) = body_value else {
+            let message = "Qobuz returned an invalid token refresh response.".to_string();
+            return Err(self.record_refresh_failure(state, message));
+        };
+        let oauth: OAuthDto = match serde_json::from_value(body_value) {
+            Ok(oauth) => oauth,
+            Err(_) => {
+                let message = "Qobuz returned an invalid token refresh response.".to_string();
+                return Err(self.record_refresh_failure(state, message));
+            }
+        };
+
+        let Some(new_access_token) = Self::non_empty(oauth.access_token) else {
+            let message = "Qobuz did not return a new access token.".to_string();
+            return Err(self.record_refresh_failure(state, message));
+        };
+        let new_refresh_token = Self::non_empty(oauth.refresh_token)
+            .unwrap_or(existing_refresh_token);
+        let expires_at = Self::expires_at_from_seconds(oauth.expires_in);
+
+        state.access_token = Some(new_access_token.clone());
+        state.refresh_token = Some(new_refresh_token.clone());
+        state.expires_at = expires_at;
+        state.expired = false;
+        state.last_refresh_failure = None;
+        state.clear_session();
+        self.notify_auth(AuthEvent::Refreshed {
+            token: new_access_token,
+            refresh_token: new_refresh_token,
+            expires_at: expires_at.unwrap_or(0),
+        });
+        Ok(())
     }
 
     // --- Auth ---
 
     /// NOTE: Qobuz API requires credentials as GET query params — not our choice.
-    pub async fn login(&mut self, email: &str, password: &str) -> Result<OAuthLoginResponse> {
+    pub async fn login(&self, email: &str, password: &str) -> Result<OAuthLoginResponse> {
         let ts = Self::ts();
         let mut sign_params: Vec<(&str, String)> = vec![
             ("password", password.to_string()),
@@ -235,83 +636,70 @@ impl QobuzClient {
                 ("request_sig", sig.as_str()),
             ])
             .send()
-            .await?;
+            .await
+            .map_err(sanitize_reqwest_error)?;
 
         let status = resp.status();
-        let body: Value = resp.json().await?;
+        // The login query string contains the password; never include the URL in errors.
+        let text = resp.text().await.map_err(sanitize_reqwest_error)?;
+        let body: Value = serde_json::from_str(&text)
+            .map_err(|_| anyhow::anyhow!("login failed ({}): invalid response", status))?;
         if !status.is_success() {
-            let msg = body
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("login failed");
+            let msg = Self::oauth_error_detail(status, Some(&body));
             bail!("login failed ({}): {}", status, msg);
         }
 
-        self.extract_and_store_token(serde_json::from_value(body)?)
+        let login: OAuthLoginResponse = serde_json::from_value(body)?;
+        self.extract_and_store_token(login).await
     }
 
-    pub async fn refresh_oauth_token(&mut self) -> Result<OAuthDto> {
-        let refresh_token = self
-            .refresh_token
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("no refresh token available"))?;
-
-        let resp = self
-            .http
-            .post(self.url("oauth2/token"))
-            .query(&[("app_id", self.app_id.as_str())])
-            .form(&[
-                ("client_id", self.app_id.as_str()),
-                ("client_secret", self.app_secret.as_str()),
-                ("refresh_token", refresh_token.as_str()),
-                ("grant_type", "refresh_token"),
-            ])
-            .send()
-            .await?;
-
-        let oauth: OAuthDto = serde_json::from_value(Self::check_response(resp).await?)?;
-        self.auth_token = oauth.access_token.clone();
-        self.refresh_token = oauth.refresh_token.clone().or(Some(refresh_token));
-        self.auth_expires_at = Self::auth_expires_at_from_oauth(&oauth);
-        self.session_id = None;
-        self.session_expires_at = None;
-        self.session_infos = None;
-        Ok(oauth)
+    pub async fn refresh_oauth_token(&self) -> Result<()> {
+        let mut state = self.auth.lock().await;
+        self.refresh_locked(&mut state).await
     }
 
-    fn extract_and_store_token(&mut self, login: OAuthLoginResponse) -> Result<OAuthLoginResponse> {
+    async fn extract_and_store_token(&self, login: OAuthLoginResponse) -> Result<OAuthLoginResponse> {
         // auth_token = OAuth2 bearer (preferred) or legacy session token
-        if let Some(token) = login
+        let token = Self::non_empty(
+            login
+                .oauth2
+                .as_ref()
+                .and_then(|o| o.access_token.clone())
+                .or_else(|| login.user_auth_token.clone()),
+        )
+        .ok_or_else(|| anyhow::anyhow!("login response did not contain an access token"))?;
+        let refresh_token = Self::non_empty(
+            login
+                .oauth2
+                .as_ref()
+                .and_then(|o| o.refresh_token.clone()),
+        );
+        let expires_at = login
             .oauth2
             .as_ref()
-            .and_then(|o| o.access_token.clone())
-            .or_else(|| login.user_auth_token.clone())
-        {
-            self.auth_token = Some(token);
-        }
-        self.refresh_token = login
-            .oauth2
-            .as_ref()
-            .and_then(|o| o.refresh_token.clone());
-        self.auth_expires_at = login
-            .oauth2
-            .as_ref()
-            .and_then(Self::auth_expires_at_from_oauth);
-        // Reset any cached playback session — it belongs to a different auth context.
-        self.session_id = None;
-        self.session_expires_at = None;
-        self.session_infos = None;
+            .and_then(|o| Self::expires_at_from_seconds(o.expires_in));
+
+        let mut state = self.auth.lock().await;
+        state.access_token = Some(token);
+        state.refresh_token = refresh_token;
+        state.expires_at = expires_at;
+        state.expired = false;
+        state.last_refresh_failure = None;
+        state.clear_session();
         Ok(login)
     }
 
     /// Start a playback session via POST /session/start.
     /// The returned session_id is required as X-Session-Id when calling /file/url.
     /// Sessions expire; we cache and reuse until 60s before expiry.
-    async fn ensure_session(&mut self) -> Result<()> {
-        let now = Self::ts();
-        if let (Some(_), Some(exp)) = (&self.session_id, self.session_expires_at) {
-            if now + 60 < exp {
-                return Ok(()); // still valid
+    async fn ensure_session(&self) -> Result<()> {
+        let _ = self.ensure_valid_auth().await?;
+        {
+            let state = self.auth.lock().await;
+            if let (Some(_), Some(exp)) = (&state.session_id, state.session_expires_at) {
+                if Self::ts().saturating_add(60) < exp {
+                    return Ok(()); // still valid
+                }
             }
         }
 
@@ -320,17 +708,11 @@ impl QobuzClient {
         let sig = self.request_sig("sessionstart", &mut sign_params, ts);
 
         let resp = self
-            .http
-            .post(self.url("session/start"))
+            .post_request("session/start")
             .query(&[
-                ("app_id", self.app_id.as_str()),
-                ("request_ts", ts.to_string().as_str()),
-                ("request_sig", sig.as_str()),
+                ("request_ts", ts.to_string()),
+                ("request_sig", sig),
             ])
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.auth_token.as_deref().unwrap_or("")),
-            )
             .form(&[("profile", "qbz-1")])
             .send()
             .await?;
@@ -340,17 +722,15 @@ impl QobuzClient {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("session/start: no session_id in response"))?
             .to_string();
-        let expires_at = body["expires_at"].as_u64().unwrap_or(now + 3600);
+        let expires_at = body["expires_at"]
+            .as_u64()
+            .unwrap_or_else(|| Self::ts().saturating_add(3600));
         let infos = body["infos"].as_str().map(|s| s.to_string());
-        eprintln!(
-            "[session] started session_id={}... expires_at={} infos={:?}",
-            &session_id[..session_id.len().min(8)],
-            expires_at,
-            infos
-        );
-        self.session_id = Some(session_id);
-        self.session_expires_at = Some(expires_at);
-        self.session_infos = infos;
+
+        let mut state = self.auth.lock().await;
+        state.session_id = Some(session_id);
+        state.session_expires_at = Some(expires_at);
+        state.session_infos = infos;
         Ok(())
     }
 
@@ -377,56 +757,88 @@ impl QobuzClient {
     }
 
     pub async fn get_track_url(
-        &mut self,
+        &self,
         track_id: i64,
         format: Format,
     ) -> Result<TrackFileUrlDto> {
-        self.ensure_session().await?;
+        let mut refreshed = false;
+        loop {
+            let _ = self.ensure_valid_auth().await?;
+            self.ensure_session().await?;
+            let (session_id, session_infos, token) = {
+                let state = self.auth.lock().await;
+                (
+                    state
+                        .session_id
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("no playback session is available"))?,
+                    state.session_infos.clone(),
+                    state.access_token.clone(),
+                )
+            };
 
-        let ts = Self::ts();
-        let intent = "stream";
-        let mut sign_params: Vec<(&str, String)> = vec![
-            ("format_id", format.id().to_string()),
-            ("intent", intent.to_string()),
-            ("track_id", track_id.to_string()),
-        ];
-        let sig = self.request_sig("fileurl", &mut sign_params, ts);
-
-        let resp = self
-            .get_request("file/url")
-            .query(&[
-                ("track_id", track_id.to_string()),
+            let ts = Self::ts();
+            let intent = "stream";
+            let mut sign_params: Vec<(&str, String)> = vec![
                 ("format_id", format.id().to_string()),
                 ("intent", intent.to_string()),
-                ("request_ts", ts.to_string()),
-                ("request_sig", sig),
-            ])
-            .send()
-            .await?;
+                ("track_id", track_id.to_string()),
+            ];
+            let sig = self.request_sig("fileurl", &mut sign_params, ts);
 
-        let body = Self::check_response(resp).await?;
-        eprintln!(
-            "[file/url] response: {}",
-            serde_json::to_string(&body).unwrap_or_default()
-        );
-        let mut url_dto: TrackFileUrlDto = serde_json::from_value(body)?;
+            let builder = self
+                .http
+                .get(self.url("file/url"))
+                .query(&[
+                    ("track_id", track_id.to_string()),
+                    ("format_id", format.id().to_string()),
+                    ("intent", intent.to_string()),
+                    ("request_ts", ts.to_string()),
+                    ("request_sig", sig),
+                ])
+                .header("X-Session-Id", session_id.as_str());
+            let request = self.build_authorized_request(builder, token.as_deref())?;
+            let response = self.execute_request(request).await?;
 
-        // Unwrap the per-track key: decrypt the CBC-wrapped key using HKDF-derived KEK.
-        if let (Some(key_field), Some(infos)) = (url_dto.key.clone(), self.session_infos.as_deref())
-        {
-            match derive_track_key(infos, &self.app_secret, &key_field) {
-                Ok(track_key) => {
-                    url_dto.key = Some(hex::encode(track_key));
-                    eprintln!("[key] track key unwrapped OK");
+            if response.status() == StatusCode::UNAUTHORIZED {
+                if !self.has_auth_tokens().await {
+                    let err = Self::check_response(response)
+                        .await
+                        .err()
+                        .unwrap_or_else(|| anyhow::anyhow!("HTTP 401: unauthorized"));
+                    return Err(err);
                 }
-                Err(e) => {
-                    eprintln!("[key] track key unwrap failed: {e}");
-                    url_dto.key = None; // disable decryption rather than play garbage
+                if refreshed {
+                    return Err(self.expire_rejected_refreshed_session().await);
+                }
+                // Refresh clears the playback session; rebuild session/start and
+                // the signed file/url request on the next iteration.
+                self.refresh_after_unauthorized(token.as_deref()).await?;
+                refreshed = true;
+                continue;
+            }
+
+            let body = Self::check_response(response).await?;
+            let mut url_dto: TrackFileUrlDto = serde_json::from_value(body)?;
+
+            // Unwrap the per-track key: decrypt the CBC-wrapped key using HKDF-derived KEK.
+            if let (Some(key_field), Some(infos)) =
+                (url_dto.key.clone(), session_infos.as_deref())
+            {
+                match derive_track_key(infos, &self.app_secret, &key_field) {
+                    Ok(track_key) => {
+                        url_dto.key = Some(hex::encode(track_key));
+                        eprintln!("[key] track key unwrapped OK");
+                    }
+                    Err(e) => {
+                        eprintln!("[key] track key unwrap failed: {e}");
+                        url_dto.key = None; // disable decryption rather than play garbage
+                    }
                 }
             }
-        }
 
-        Ok(url_dto)
+            return Ok(url_dto);
+        }
     }
 
     pub async fn get_track_download_url(
@@ -648,12 +1060,39 @@ impl QobuzClient {
             self.search_artists(query, offset, limit),
         );
 
-        // Convert successful Results into Some(value) and Errors into None
+        let mut first_error: Option<anyhow::Error> = None;
+        let tracks = match tracks_res {
+            Ok(value) => Some(value),
+            Err(err) => {
+                first_error = Some(err);
+                None
+            }
+        };
+        let albums = match albums_res {
+            Ok(value) => Some(value),
+            Err(err) => {
+                first_error.get_or_insert(err);
+                None
+            }
+        };
+        let artists = match artists_res {
+            Ok(value) => Some(value),
+            Err(err) => {
+                first_error.get_or_insert(err);
+                None
+            }
+        };
+        if tracks.is_none() && albums.is_none() && artists.is_none() {
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        }
+
         Ok(SearchCatalogDto {
             query: Some(query.to_string()),
-            tracks: tracks_res.ok(),
-            albums: albums_res.ok(),
-            artists: artists_res.ok(),
+            tracks,
+            albums,
+            artists,
             playlists: None,
         })
     }
@@ -1114,5 +1553,582 @@ impl QobuzClient {
             .await?;
         Self::check_response(resp).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    #[derive(Debug, Clone)]
+    struct MockRequest {
+        method: String,
+        target: String,
+        headers: HashMap<String, String>,
+        body: String,
+    }
+
+    impl MockRequest {
+        fn path(&self) -> &str {
+            self.target.split('?').next().unwrap_or(&self.target)
+        }
+
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
+        }
+    }
+
+    struct MockResponse {
+        status: u16,
+        body: String,
+    }
+
+    impl MockResponse {
+        fn json(status: u16, body: Value) -> Self {
+            Self {
+                status,
+                body: body.to_string(),
+            }
+        }
+    }
+
+    struct MockServer {
+        base_url: String,
+        requests: StdArc<StdMutex<Vec<MockRequest>>>,
+        task: JoinHandle<()>,
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<MockRequest> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos;
+                break;
+            }
+        }
+
+        let headers_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = headers_text.split("\r\n");
+        let mut first = lines.next()?.split_whitespace();
+        let method = first.next()?.to_string();
+        let target = first.next()?.to_string();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((key, value)) = line.split_once(':') {
+                headers.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        let content_length = headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = buf[header_end + 4..].to_vec();
+        while body.len() < content_length {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_length);
+
+        Some(MockRequest {
+            method,
+            target,
+            headers,
+            body: String::from_utf8_lossy(&body).to_string(),
+        })
+    }
+
+    async fn start_mock<F>(handler: F) -> MockServer
+    where
+        F: Fn(&MockRequest, usize) -> MockResponse + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = StdArc::new(StdMutex::new(Vec::new()));
+        let requests_for_task = requests.clone();
+        let handler = StdArc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let Some(request) = read_request(&mut stream).await else {
+                    continue;
+                };
+                let index = {
+                    let mut list = requests_for_task.lock().unwrap();
+                    list.push(request.clone());
+                    list.len() - 1
+                };
+                let response = handler(&request, index);
+                let reason = match response.status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    401 => "Unauthorized",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                let wire = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.status,
+                    reason,
+                    response.body.len(),
+                    response.body
+                );
+                let _ = stream.write_all(wire.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        MockServer {
+            base_url: format!("http://{}/", addr),
+            requests,
+            task,
+        }
+    }
+
+    impl MockServer {
+        fn requests(&self) -> Vec<MockRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    fn collect_events() -> (AuthNotifier, StdArc<StdMutex<Vec<AuthEvent>>>) {
+        let events = StdArc::new(StdMutex::new(Vec::new()));
+        let sink = events.clone();
+        let notifier: AuthNotifier = StdArc::new(move |event| {
+            sink.lock().unwrap().push(event);
+        });
+        (notifier, events)
+    }
+
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[tokio::test]
+    async fn refreshes_expired_token_proactively_and_persists_rotation() {
+        let (notifier, events) = collect_events();
+        let server = start_mock(|req, _| match req.path() {
+            "/oauth2/token" => MockResponse::json(
+                200,
+                serde_json::json!({
+                    "access_token": "new-access",
+                    "refresh_token": "new-refresh",
+                    "expires_in": 3600
+                }),
+            ),
+            "/user/get" => MockResponse::json(
+                200,
+                serde_json::json!({ "user": { "id": 7, "display_name": "Tester" } }),
+            ),
+            _ => MockResponse::json(404, serde_json::json!({ "message": "not found" })),
+        })
+        .await;
+        let mut client = QobuzClient::new_for_test(&server.base_url, notifier).unwrap();
+        client.set_auth_state(
+            Some("old-access".to_string()),
+            Some("old-refresh".to_string()),
+            Some(now() - 10),
+        );
+
+        let user = client.get_user().await.unwrap();
+        assert_eq!(user.id, Some(7));
+        let (token, refresh, expires_at) = client.auth_state();
+        assert_eq!(token.as_deref(), Some("new-access"));
+        assert_eq!(refresh.as_deref(), Some("new-refresh"));
+        assert!(expires_at.unwrap() > now());
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].method, "POST");
+        assert_eq!(recorded[0].path(), "/oauth2/token");
+        assert!(recorded[0].body.contains("refresh_token=old-refresh"));
+        assert_eq!(recorded[1].path(), "/user/get");
+        assert_eq!(
+            recorded[1].header("authorization"),
+            Some("Bearer new-access")
+        );
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AuthEvent::Refreshed {
+                token,
+                refresh_token,
+                ..
+            } => {
+                assert_eq!(token, "new-access");
+                assert_eq!(refresh_token, "new-refresh");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_response_without_access_token_keeps_old_session() {
+        let (notifier, events) = collect_events();
+        let server = start_mock(|req, _| match req.path() {
+            "/oauth2/token" => MockResponse::json(
+                200,
+                serde_json::json!({ "refresh_token": "unexpected" }),
+            ),
+            _ => MockResponse::json(200, serde_json::json!({ "user": { "id": 7 } })),
+        })
+        .await;
+        let mut client = QobuzClient::new_for_test(&server.base_url, notifier).unwrap();
+        client.set_auth_state(
+            Some("old-access".to_string()),
+            Some("old-refresh".to_string()),
+            Some(now() - 10),
+        );
+
+        let err = client.get_user().await.unwrap_err().to_string();
+        assert!(err.contains("did not return a new access token"), "{err}");
+        let (token, refresh, _) = client.auth_state();
+        assert_eq!(token.as_deref(), Some("old-access"));
+        assert_eq!(refresh.as_deref(), Some("old-refresh"));
+        assert_eq!(server.requests().len(), 1);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], AuthEvent::RefreshFailed { .. }));
+    }
+
+    #[tokio::test]
+    async fn retries_once_on_unauthorized_with_rotated_token() {
+        let (notifier, events) = collect_events();
+        let server = start_mock(|req, _| match req.path() {
+            "/oauth2/token" => MockResponse::json(
+                200,
+                serde_json::json!({
+                    "access_token": "fresh-access",
+                    "refresh_token": "fresh-refresh",
+                    "expires_in": 3600
+                }),
+            ),
+            "/user/get" => {
+                if req.header("authorization") == Some("Bearer fresh-access") {
+                    MockResponse::json(200, serde_json::json!({ "user": { "id": 9 } }))
+                } else {
+                    MockResponse::json(401, serde_json::json!({ "message": "unauthorized" }))
+                }
+            }
+            _ => MockResponse::json(404, serde_json::json!({})),
+        })
+        .await;
+        let mut client = QobuzClient::new_for_test(&server.base_url, notifier).unwrap();
+        client.set_auth_state(
+            Some("stale-access".to_string()),
+            Some("old-refresh".to_string()),
+            Some(now() + 3600),
+        );
+
+        let user = client.get_user().await.unwrap();
+        assert_eq!(user.id, Some(9));
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].path(), "/user/get");
+        assert_eq!(recorded[0].header("authorization"), Some("Bearer stale-access"));
+        assert_eq!(recorded[1].path(), "/oauth2/token");
+        assert_eq!(recorded[2].path(), "/user/get");
+        assert_eq!(
+            recorded[2].header("authorization"),
+            Some("Bearer fresh-access")
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], AuthEvent::Refreshed { .. }));
+    }
+
+    #[tokio::test]
+    async fn second_unauthorized_expires_session_once_without_refresh_loop() {
+        let (notifier, events) = collect_events();
+        let server = start_mock(|req, _| match req.path() {
+            "/oauth2/token" => MockResponse::json(
+                200,
+                serde_json::json!({
+                    "access_token": "fresh-access",
+                    "refresh_token": "fresh-refresh",
+                    "expires_in": 3600
+                }),
+            ),
+            "/user/get" => MockResponse::json(401, serde_json::json!({ "message": "unauthorized" })),
+            _ => MockResponse::json(404, serde_json::json!({})),
+        })
+        .await;
+        let mut client = QobuzClient::new_for_test(&server.base_url, notifier).unwrap();
+        client.set_auth_state(
+            Some("stale-access".to_string()),
+            Some("old-refresh".to_string()),
+            Some(now() + 3600),
+        );
+
+        let err = client.get_user().await.unwrap_err().to_string();
+        assert!(err.contains("rejected the refreshed session"), "{err}");
+        let (token, refresh, expires_at) = client.auth_state();
+        assert!(token.is_none());
+        assert!(refresh.is_none());
+        assert!(expires_at.is_none());
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.path() == "/oauth2/token")
+                .count(),
+            1
+        );
+
+        let request_count = server.requests().len();
+        let second_err = client.get_user().await.unwrap_err().to_string();
+        assert!(second_err.contains("Session expired"), "{second_err}");
+        assert_eq!(server.requests().len(), request_count);
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], AuthEvent::Refreshed { .. }));
+        assert!(matches!(events[1], AuthEvent::Expired { .. }));
+    }
+
+    #[tokio::test]
+    async fn invalid_grant_clears_tokens_and_notifies_once() {
+        let (notifier, events) = collect_events();
+        let server = start_mock(|req, _| match req.path() {
+            "/oauth2/token" => MockResponse::json(
+                400,
+                serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": "Refresh token expired"
+                }),
+            ),
+            _ => MockResponse::json(200, serde_json::json!({ "user": { "id": 1 } })),
+        })
+        .await;
+        let mut client = QobuzClient::new_for_test(&server.base_url, notifier).unwrap();
+        client.set_auth_state(
+            Some("old-access".to_string()),
+            Some("old-refresh".to_string()),
+            Some(now() - 10),
+        );
+
+        let err = client.refresh_oauth_token().await.unwrap_err().to_string();
+        assert!(err.contains("Refresh token expired"), "{err}");
+        let (token, refresh, expires_at) = client.auth_state();
+        assert!(token.is_none());
+        assert!(refresh.is_none());
+        assert!(expires_at.is_none());
+
+        let err = client.get_user().await.unwrap_err().to_string();
+        assert!(err.contains("Session expired"), "{err}");
+        assert_eq!(server.requests().len(), 1);
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AuthEvent::Expired { message } => assert!(message.contains("Refresh token expired")),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_refresh_failure_keeps_tokens_and_can_retry() {
+        let (notifier, events) = collect_events();
+        let server = start_mock(|req, index| match req.path() {
+            "/oauth2/token" => {
+                if index == 0 {
+                    MockResponse::json(
+                        503,
+                        serde_json::json!({ "message": "temporarily unavailable" }),
+                    )
+                } else {
+                    MockResponse::json(
+                        200,
+                        serde_json::json!({
+                            "access_token": "recovered-access",
+                            "refresh_token": "recovered-refresh",
+                            "expires_in": 3600
+                        }),
+                    )
+                }
+            }
+            "/user/get" => MockResponse::json(200, serde_json::json!({ "user": { "id": 5 } })),
+            _ => MockResponse::json(404, serde_json::json!({})),
+        })
+        .await;
+        let mut client = QobuzClient::new_for_test(&server.base_url, notifier).unwrap();
+        client.set_auth_state(
+            Some("old-access".to_string()),
+            Some("old-refresh".to_string()),
+            Some(now() - 10),
+        );
+
+        let err = client.get_user().await.unwrap_err().to_string();
+        assert!(err.contains("Could not refresh session"), "{err}");
+        let (token, refresh, _) = client.auth_state();
+        assert_eq!(token.as_deref(), Some("old-access"));
+        assert_eq!(refresh.as_deref(), Some("old-refresh"));
+
+        let user = client.get_user().await.unwrap();
+        assert_eq!(user.id, Some(5));
+        let (token, refresh, _) = client.auth_state();
+        assert_eq!(token.as_deref(), Some("recovered-access"));
+        assert_eq!(refresh.as_deref(), Some("recovered-refresh"));
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], AuthEvent::RefreshFailed { .. }));
+        assert!(matches!(events[1], AuthEvent::Refreshed { .. }));
+    }
+
+    #[tokio::test]
+    async fn refresh_without_rotated_refresh_token_keeps_existing_one() {
+        let (notifier, _events) = collect_events();
+        let server = start_mock(|req, _| match req.path() {
+            "/oauth2/token" => MockResponse::json(
+                200,
+                serde_json::json!({
+                    "access_token": "next-access",
+                    "expires_in": 3600
+                }),
+            ),
+            _ => MockResponse::json(404, serde_json::json!({})),
+        })
+        .await;
+        let mut client = QobuzClient::new_for_test(&server.base_url, notifier).unwrap();
+        client.set_auth_state(
+            Some("old-access".to_string()),
+            Some("keep-refresh".to_string()),
+            Some(now() - 10),
+        );
+
+        client.refresh_oauth_token().await.unwrap();
+        let (token, refresh, _) = client.auth_state();
+        assert_eq!(token.as_deref(), Some("next-access"));
+        assert_eq!(refresh.as_deref(), Some("keep-refresh"));
+    }
+
+    #[tokio::test]
+    async fn login_failure_does_not_leak_password_in_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let (notifier, _events) = collect_events();
+        let base_url = format!("http://{}/", addr);
+        let client = QobuzClient::new_for_test(&base_url, notifier).unwrap();
+
+        let err = client
+            .login("alice@example.com", "super-secret-password")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("super-secret-password"), "{err}");
+        assert!(!err.contains("alice@example.com"), "{err}");
+        assert!(!err.contains("http://"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn file_url_retry_rebuilds_playback_session_after_token_refresh() {
+        let (notifier, events) = collect_events();
+        let server = start_mock(|req, _| match req.path() {
+            "/session/start" => {
+                if req.header("authorization") == Some("Bearer fresh-access") {
+                    MockResponse::json(200, serde_json::json!({ "session_id": "session-2" }))
+                } else {
+                    MockResponse::json(200, serde_json::json!({ "session_id": "session-1" }))
+                }
+            }
+            "/file/url" => {
+                let fresh = req.header("authorization") == Some("Bearer fresh-access");
+                let session = req.header("x-session-id") == Some("session-2");
+                if fresh && session {
+                    MockResponse::json(
+                        200,
+                        serde_json::json!({
+                            "track_id": 42,
+                            "url": "https://example.invalid/audio.flac",
+                            "format_id": 6
+                        }),
+                    )
+                } else {
+                    MockResponse::json(401, serde_json::json!({ "message": "unauthorized" }))
+                }
+            }
+            "/oauth2/token" => MockResponse::json(
+                200,
+                serde_json::json!({
+                    "access_token": "fresh-access",
+                    "refresh_token": "fresh-refresh",
+                    "expires_in": 3600
+                }),
+            ),
+            _ => MockResponse::json(404, serde_json::json!({})),
+        })
+        .await;
+        let mut client = QobuzClient::new_for_test(&server.base_url, notifier).unwrap();
+        client.set_auth_state(
+            Some("stale-access".to_string()),
+            Some("old-refresh".to_string()),
+            Some(now() + 3600),
+        );
+
+        let url = client.get_track_url(42, Format::Cd).await.unwrap();
+        assert_eq!(url.url.as_deref(), Some("https://example.invalid/audio.flac"));
+
+        let recorded = server.requests();
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|r| r.path() == "/oauth2/token")
+                .count(),
+            1
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|r| r.path() == "/session/start")
+                .count(),
+            2
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|r| r.path() == "/file/url")
+                .count(),
+            2
+        );
+        let final_file_req = recorded
+            .iter()
+            .rev()
+            .find(|r| r.path() == "/file/url")
+            .unwrap();
+        assert_eq!(final_file_req.header("authorization"), Some("Bearer fresh-access"));
+        assert_eq!(final_file_req.header("x-session-id"), Some("session-2"));
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], AuthEvent::Refreshed { .. }));
     }
 }

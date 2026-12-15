@@ -33,10 +33,11 @@ public:
     void showFavAlbums(const QJsonObject &result);
     void showFavArtists(const QJsonObject &result);
     void showArtist(const QJsonObject &artist);
-    void updateArtistReleases(const QString &releaseType, const QJsonArray &items, bool hasMore, int offset);
+    void updateArtistReleases(const QString &releaseType, const QJsonArray &items, bool hasMore, int offset, qint64 artistId);
+    void onArtistReleasesFailed(const QString &releaseType, qint64 artistId, int offset, const QString &error);
     void setFavAlbumIds(const QSet<QString> &ids);
     void setFavArtistIds(const QSet<qint64> &ids);
-    void onDeepShuffleTracks(const QJsonArray &tracks);
+    void onDeepShuffleTracks(const QJsonArray &tracks, quint64 requestId);
     void showGenreBrowser();
     void showPlaylistBrowser();
     void setCurrentPlaylistFollowed(bool followed);
@@ -52,6 +53,7 @@ signals:
     void downloadAlbumRequested(const QString &albumId);
     void downloadPlaylistRequested(qint64 playlistId);
     void playTrackRequested(qint64 trackId);
+    void favTrackRequested(qint64 trackId, bool favorite);
 
 private:
     enum StackPage {

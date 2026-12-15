@@ -586,7 +586,7 @@ void GenreBrowserView::startDeepShuffleFromLoadedAlbums()
     m_waitingDeepShuffle = true;
     m_deepShuffleBtn->setEnabled(false);
     m_deepShuffleBtn->setText(tr("Loading…"));
-    m_backend->getAlbumsTracks(albumIds);
+    m_deepShuffleRequestId = m_backend->getAlbumsTracks(albumIds);
 }
 
 void GenreBrowserView::requestAlbumsPage(const QString &genreIds, const QString &type, int offset, bool append)
@@ -695,12 +695,13 @@ void GenreBrowserView::onDeepShuffleClicked()
     startDeepShuffleFromLoadedAlbums();
 }
 
-bool GenreBrowserView::tryHandleDeepShuffleTracks(const QJsonArray &tracks)
+bool GenreBrowserView::tryHandleDeepShuffleTracks(const QJsonArray &tracks, quint64 requestId)
 {
-    if (!m_waitingDeepShuffle)
+    if (!m_waitingDeepShuffle || requestId == 0 || requestId != m_deepShuffleRequestId)
         return false;
 
     m_waitingDeepShuffle = false;
+    m_deepShuffleRequestId = 0;
     m_collectAlbumsForDeepShuffle = false;
     m_deepShuffleBtn->setEnabled(true);
     m_deepShuffleBtn->setText(tr("⇄  Deep Shuffle"));

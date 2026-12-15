@@ -56,7 +56,8 @@ namespace Context
     public:
         explicit View(QobuzBackend *backend, QWidget *parent = nullptr);
 
-        void setFavTrackIds(const QSet<qint64> &ids) { m_favTrackIds = ids; }
+        void clearTrack();
+        void setFavTrackIds(const QSet<qint64> &ids) { m_favTrackIds = ids; updateFavButton(); }
         void addFavTrackId(qint64 id) { m_favTrackIds.insert(id); updateFavButton(); }
         void removeFavTrackId(qint64 id) { m_favTrackIds.remove(id); updateFavButton(); }
 

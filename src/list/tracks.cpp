@@ -207,6 +207,33 @@ void Tracks::setUserPlaylists(const QVector<QPair<qint64, QString>> &playlists)
     m_userPlaylists = playlists;
 }
 
+qint64 Tracks::selectedTrackId() const
+{
+    if (!currentIndex().isValid())
+        return 0;
+    return m_model->data(currentIndex(), TrackListModel::TrackIdRole).toLongLong();
+}
+
+int Tracks::verticalScrollPosition() const
+{
+    return verticalScrollBar() ? verticalScrollBar()->value() : 0;
+}
+
+void Tracks::restoreViewState(qint64 trackId, int scrollPosition)
+{
+    if (trackId > 0) {
+        for (int row = 0; row < m_model->rowCount(); ++row) {
+            const QModelIndex idx = m_model->index(row, TrackListModel::ColTitle);
+            if (m_model->data(idx, TrackListModel::TrackIdRole).toLongLong() == trackId) {
+                setCurrentIndex(idx);
+                break;
+            }
+        }
+    }
+    if (verticalScrollBar())
+        verticalScrollBar()->setValue(scrollPosition);
+}
+
 void Tracks::setPlayingTrackId(qint64 id)
 {
     m_model->setPlayingId(id);
@@ -340,14 +367,12 @@ void Tracks::onContextMenu(const QPoint &pos)
     if (isFav) {
         auto *remFav = menu.addAction(QIcon(":/res/icons/non-starred-symbolic.svg"), tr("Remove from favorites"));
         connect(remFav, &QAction::triggered, this, [this, id] {
-            m_backend->removeFavTrack(id);
-            m_model->removeFavId(id);
+            emit favTrackRequested(id, false);
         });
     } else {
         auto *addFav = menu.addAction(QIcon(":/res/icons/starred-symbolic.svg"), tr("Add to favorites"));
         connect(addFav, &QAction::triggered, this, [this, id] {
-            m_backend->addFavTrack(id);
-            m_model->addFavId(id);
+            emit favTrackRequested(id, true);
         });
     }
 
@@ -397,7 +422,7 @@ void Tracks::onContextMenu(const QPoint &pos)
             QIcon(":/res/icons/view-media-album-cover.svg"),
             tr("Open album: %1").arg(QString(m_model->trackAt(index.row()).album).replace(QLatin1Char('&'), QStringLiteral("&&"))));
         connect(openAlbum, &QAction::triggered, this, [this, albumId] {
-            m_backend->getAlbum(albumId);
+            emit albumRequested(albumId);
         });
         auto *albumNext = menu.addAction(
             QIcon(":/res/icons/media-skip-forward.svg"), tr("Play album next"));
@@ -420,7 +445,7 @@ void Tracks::onContextMenu(const QPoint &pos)
             QIcon(":/res/icons/view-media-artist.svg"),
             tr("Open artist: %1").arg(QString(artistName).replace(QLatin1Char('&'), QStringLiteral("&&"))));
         connect(openArtist, &QAction::triggered, this, [this, artistId] {
-            m_backend->getArtist(artistId);
+            emit artistRequested(artistId);
         });
     }
 
@@ -446,10 +471,9 @@ void Tracks::onContextMenu(const QPoint &pos)
             if (m_userPlaylists.isEmpty()) menu.addSeparator();
             auto *remFromPl = menu.addAction(QIcon(":/res/icons/list-remove.svg"), tr("Remove from this playlist"));
             const qint64 curPlaylistId = m_playlistId;
-            const int    curRow        = index.row();
-            connect(remFromPl, &QAction::triggered, this, [this, curPlaylistId, playlistTrackId, curRow] {
+            connect(remFromPl, &QAction::triggered, this, [this, curPlaylistId, playlistTrackId] {
                 emit removeFromPlaylistRequested(curPlaylistId, playlistTrackId);
-                m_model->removeTrack(curRow);  // optimistic: remove immediately from view
+                m_model->removeTrackByPlaylistId(playlistTrackId);
             });
         }
     }

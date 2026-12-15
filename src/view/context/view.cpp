@@ -127,6 +127,24 @@ View::View(QobuzBackend *backend, QWidget *parent)
     connect(m_backend, &QobuzBackend::trackChanged, this, &View::onTrackChanged);
 }
 
+void View::clearTrack()
+{
+    m_currentTrack = {};
+    m_title->setText(tr("Not playing"));
+    m_artistBtn->setText(QString());
+    m_artistBtn->setEnabled(false);
+    m_artistBtn->setCursor(Qt::ArrowCursor);
+    m_albumBtn->setText(QString());
+    m_albumBtn->setEnabled(false);
+    m_albumBtn->setCursor(Qt::ArrowCursor);
+    m_albumBtn->hide();
+    m_quality->clear();
+    m_quality->hide();
+    m_favBtn->hide();
+    m_currentArtUrl.clear();
+    m_albumArt->setPixmap(QPixmap());
+}
+
 void View::onTrackChanged(const QJsonObject &track)
 {
     m_currentTrack = track;
@@ -153,10 +171,14 @@ void View::onTrackChanged(const QJsonObject &track)
     m_albumBtn->setCursor(!albumId.isEmpty() ? Qt::PointingHandCursor : Qt::ArrowCursor);
     m_albumBtn->setVisible(!albumTitle.isEmpty());
 
-    // Quality info
+    // Quality info (track-specific first, then album fallback)
     const QJsonObject album = track["album"].toObject();
-    const int bits = album["maximum_bit_depth"].toInt();
-    const double rate = album["maximum_sampling_rate"].toDouble();
+    int bits = track["maximum_bit_depth"].toInt();
+    double rate = track["maximum_sampling_rate"].toDouble();
+    if (bits <= 0)
+        bits = album["maximum_bit_depth"].toInt();
+    if (rate <= 0)
+        rate = album["maximum_sampling_rate"].toDouble();
     if (bits > 0 && rate > 0) {
         const QString rateStr = (rate == static_cast<int>(rate))
             ? QString::number(static_cast<int>(rate))
@@ -178,8 +200,12 @@ void View::onTrackChanged(const QJsonObject &track)
     if (artUrl.isEmpty())
         artUrl = img["small"].toString();
 
-    if (!artUrl.isEmpty() && artUrl != m_currentArtUrl) {
+    if (artUrl.isEmpty()) {
+        m_currentArtUrl.clear();
+        m_albumArt->setPixmap(QPixmap());
+    } else if (artUrl != m_currentArtUrl) {
         m_currentArtUrl = artUrl;
+        m_albumArt->setPixmap(QPixmap());
         m_nam->get(QNetworkRequest(QUrl(artUrl)));
     }
 }
@@ -210,13 +236,17 @@ void View::updateFavButton()
 void View::onArtReady(QNetworkReply *reply)
 {
     reply->deleteLater();
-    if (reply->error() != QNetworkReply::NoError)
-        return;
     if (reply->url().toString() != m_currentArtUrl)
         return;
+    if (reply->error() != QNetworkReply::NoError) {
+        m_albumArt->setPixmap(QPixmap());
+        return;
+    }
     QPixmap pix;
     if (pix.loadFromData(reply->readAll()))
         m_albumArt->setPixmap(pix);
+    else
+        m_albumArt->setPixmap(QPixmap());
 }
 
 } // namespace Context

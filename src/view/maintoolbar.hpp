@@ -31,6 +31,10 @@ public:
     void setQueueToggleChecked(bool checked);
     void setSearchToggleChecked(bool checked);
     void setTransfersToggleChecked(bool checked);
+    void setBackEnabled(bool enabled);
+    void setForwardEnabled(bool enabled);
+    QAction *backAction() const { return m_backAction; }
+    QAction *forwardAction() const { return m_forwardAction; }
 
     void setUserPlaylists(const QVector<QPair<qint64, QString>> &playlists) { m_userPlaylists = playlists; }
     void setFavTrackIds(const QSet<qint64> &ids) { m_favTrackIds = ids; }
@@ -46,6 +50,8 @@ signals:
     void addToPlaylistRequested(qint64 trackId, qint64 playlistId);
     void favTrackRequested(qint64 trackId);
     void unfavTrackRequested(qint64 trackId);
+    void backRequested();
+    void forwardRequested();
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
@@ -75,6 +81,8 @@ private:
 
     QLabel          *m_artLabel    = nullptr;
     QLabel          *m_trackLabel  = nullptr;
+    QAction         *m_backAction  = nullptr;
+    QAction         *m_forwardAction = nullptr;
     QAction         *m_previous    = nullptr;
     QAction         *m_playPause   = nullptr;
     QAction         *m_next        = nullptr;

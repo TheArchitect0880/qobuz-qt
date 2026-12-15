@@ -10,6 +10,7 @@
 #include <QMenu>
 #include <QDateTime>
 #include <QSignalBlocker>
+#include <QKeySequence>
 
 MainToolBar::MainToolBar(QobuzBackend *backend, PlayQueue *queue, PlaybackController *controller, QWidget *parent)
     : QToolBar(parent)
@@ -25,6 +26,19 @@ MainToolBar::MainToolBar(QobuzBackend *backend, PlayQueue *queue, PlaybackContro
     m_nam = new QNetworkAccessManager(this);
     m_albumQueueHelper = new AlbumQueueHelper(m_backend, m_queue, this);
     connect(m_nam, &QNetworkAccessManager::finished, this, &MainToolBar::onAlbumArtReady);
+
+    // ---- Back / Forward ----
+    m_backAction = addAction(Icon::get(QStringLiteral("go-previous")), tr("Back"));
+    m_backAction->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Left));
+    m_backAction->setToolTip(tr("Back (Alt+Left)"));
+    m_backAction->setEnabled(false);
+    connect(m_backAction, &QAction::triggered, this, &MainToolBar::backRequested);
+
+    m_forwardAction = addAction(Icon::get(QStringLiteral("go-next")), tr("Forward"));
+    m_forwardAction->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Right));
+    m_forwardAction->setToolTip(tr("Forward (Alt+Right)"));
+    m_forwardAction->setEnabled(false);
+    connect(m_forwardAction, &QAction::triggered, this, &MainToolBar::forwardRequested);
 
     // ---- Album art ----
     m_artLabel = new QLabel(this);
@@ -221,9 +235,12 @@ MainToolBar::MainToolBar(QobuzBackend *backend, PlayQueue *queue, PlaybackContro
 void MainToolBar::resizeEvent(QResizeEvent *event)
 {
     QToolBar::resizeEvent(event);
-    const int spacerWidth = event->size().width() / 6;
-    m_leftSpacer->setMinimumWidth(spacerWidth);
-    m_rightSpacer->setMinimumWidth(spacerWidth);
+    const bool compact = event->size().width() < 900;
+    m_trackLabel->setFixedWidth(compact ? 100 : 140);
+    m_progress->setMinimumWidth(compact ? 130 : 200);
+    m_progress->setMaximumWidth(compact ? 220 : 500);
+    m_leftSpacer->setMinimumWidth(0);
+    m_rightSpacer->setMinimumWidth(0);
 }
 
 bool MainToolBar::eventFilter(QObject *obj, QEvent *event)
@@ -271,8 +288,12 @@ void MainToolBar::setCurrentTrack(const QJsonObject &track)
     }
 
     const QString artUrl = track["album"].toObject()["image"].toObject()["small"].toString();
-    if (!artUrl.isEmpty() && artUrl != m_currentArtUrl) {
+    if (artUrl.isEmpty()) {
+        m_currentArtUrl.clear();
+        m_artLabel->setPixmap(QIcon(":/res/icons/view-media-album-cover.svg").pixmap(32, 32));
+    } else if (artUrl != m_currentArtUrl) {
         m_currentArtUrl = artUrl;
+        m_artLabel->setPixmap(QIcon(":/res/icons/view-media-album-cover.svg").pixmap(32, 32));
         fetchAlbumArt(artUrl);
     }
 }
@@ -307,6 +328,18 @@ void MainToolBar::setTransfersToggleChecked(bool checked)
 {
     const QSignalBlocker blocker(m_transfers);
     m_transfers->setChecked(checked);
+}
+
+void MainToolBar::setBackEnabled(bool enabled)
+{
+    if (m_backAction)
+        m_backAction->setEnabled(enabled);
+}
+
+void MainToolBar::setForwardEnabled(bool enabled)
+{
+    if (m_forwardAction)
+        m_forwardAction->setEnabled(enabled);
 }
 
 // ---- private slots ----
@@ -408,9 +441,15 @@ void MainToolBar::fetchAlbumArt(const QString &url)
 void MainToolBar::onAlbumArtReady(QNetworkReply *reply)
 {
     reply->deleteLater();
-    if (reply->error() != QNetworkReply::NoError) return;
-    if (reply->url().toString() != m_currentArtUrl) return;
+    if (reply->url().toString() != m_currentArtUrl)
+        return;
+    if (reply->error() != QNetworkReply::NoError) {
+        m_artLabel->setPixmap(QIcon(":/res/icons/view-media-album-cover.svg").pixmap(32, 32));
+        return;
+    }
     QPixmap pix;
     if (pix.loadFromData(reply->readAll()))
         m_artLabel->setPixmap(pix);
+    else
+        m_artLabel->setPixmap(QIcon(":/res/icons/view-media-album-cover.svg").pixmap(32, 32));
 }

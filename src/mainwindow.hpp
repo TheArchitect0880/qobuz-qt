@@ -21,9 +21,14 @@
 #include <QPair>
 #include <QString>
 #include <QByteArray>
+#include <QHash>
+#include <QSize>
+#include <utility>
 
 class Mpris;
 class QCloseEvent;
+class QEvent;
+class QAction;
 
 class MainWindow : public QMainWindow
 {
@@ -31,10 +36,12 @@ class MainWindow : public QMainWindow
 
 public:
     explicit MainWindow(QobuzBackend *backend, QWidget *parent = nullptr);
+    ~MainWindow() override;
     static QSize defaultSize() { return {1100, 700}; }
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private slots:
     void onLoginSuccess(const QString &token, const QString &refreshToken, qint64 expiresAt, const QJsonObject &user);
@@ -76,6 +83,41 @@ private:
     bool m_showFavAlbumsOnLoad = false;
     bool m_showFavArtistsOnLoad = false;
     bool m_restoringSessionRefresh = false;
+    bool m_restorePending = false;
+    bool m_rememberLogin = true;
+    bool m_signedIn = false;
+    bool m_loginDialogOpen = false;
+
+    enum class NavType {
+        Welcome,
+        Album,
+        Playlist,
+        FavTracks,
+        FavAlbums,
+        FavArtists,
+        Artist,
+        Genres,
+        Playlists,
+    };
+    struct NavEntry {
+        NavType type = NavType::Welcome;
+        QString id;
+        qint64 numericId = 0;
+        qint64 selectedTrackId = 0;
+        int scrollPosition = 0;
+        QString artistFilter;
+
+        NavEntry() = default;
+        NavEntry(NavType t, QString i, qint64 n)
+            : type(t), id(std::move(i)), numericId(n) {}
+    };
+    NavEntry m_currentNav;
+    QVector<NavEntry> m_navHistory;
+    QVector<NavEntry> m_forwardHistory;
+    qint64 m_pendingRestoreTrackId = 0;
+    int m_pendingRestoreScroll = 0;
+    QString m_pendingRestoreArtistFilter;
+    int m_pendingRestoreArtistScroll = 0;
     MainToolBar     *m_toolBar     = nullptr;
     MainContent     *m_content     = nullptr;
     List::Library   *m_library     = nullptr;
@@ -86,7 +128,10 @@ private:
     QDockWidget     *m_libraryDock = nullptr;
     LastFmScrobbler *m_scrobbler   = nullptr;
     Mpris           *m_mpris       = nullptr;
+    QAction         *m_signInAction  = nullptr;
+    QAction         *m_signOutAction = nullptr;
     QByteArray       m_defaultWindowState;
+    QHash<QString, QSize> m_dockSizes;
 
     void setupMenuBar();
     void setupDocks();
@@ -99,8 +144,28 @@ private:
     void connectToolbarSignals();
     void tryRestoreSession();
     void continueRestoredSession();
+    void openLoginDialog(const QString &message = QString());
+    void signOut();
+    void handleAuthRefreshSuccess(const QString &token, const QString &refreshToken, qint64 expiresAt);
+    void handleAuthRefreshFailed(const QString &error);
+    void handleAuthExpired(const QString &reason);
+    void persistStoredAuth(const QString &token, const QString &refreshToken, qint64 expiresAt);
+    void clearStoredAuth(bool reportErrors);
+    void updateAuthActions();
+    void clearUserData();
     void restoreWindowLayout();
     void saveWindowLayout() const;
+    QVector<QDockWidget *> layoutDocks() const;
+    void restoreDockSizes();
+    void rememberDockSize(QDockWidget *dock);
     int currentLibraryDockWidth() const;
     void restoreLibraryDockWidth(int width);
+    void navigateTo(NavEntry entry);
+    void captureNavState(NavEntry &entry) const;
+    void goBack();
+    void goForward();
+    void restoreNav(const NavEntry &entry);
+    void updateNavigationActions();
+    void setTrackFavorite(qint64 trackId, bool favorite);
+    void setAlbumFavorite(const QString &albumId, bool favorite);
 };

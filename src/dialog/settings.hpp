@@ -44,6 +44,7 @@ private:
     QPushButton *m_lastFmConnect   = nullptr;
     QLabel      *m_lastFmStatus    = nullptr;
     QNetworkAccessManager *m_nam   = nullptr;
+    QString m_newLastFmSessionKey;
 
     void applyChanges();
     void onLastFmConnect();

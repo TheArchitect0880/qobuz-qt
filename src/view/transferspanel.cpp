@@ -2,18 +2,47 @@
 
 #include "../util/icon.hpp"
 
+#include <QDesktopServices>
+#include <QFileInfo>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
 #include <QPushButton>
 #include <QTreeWidget>
+#include <QUrl>
 #include <QVBoxLayout>
 
 namespace
 {
 constexpr int TransferIdRole = Qt::UserRole + 1;
 constexpr int StatusRole = Qt::UserRole + 2;
+constexpr int PathRole = Qt::UserRole + 3;
+
+QString statusLabel(const QString &status, int failedCount)
+{
+    if (status == QLatin1String("completed")) {
+        return failedCount > 0
+            ? TransfersPanel::tr("Completed with errors")
+            : TransfersPanel::tr("Completed");
+    }
+    if (status == QLatin1String("failed"))
+        return TransfersPanel::tr("Failed");
+    if (status == QLatin1String("cancelled"))
+        return TransfersPanel::tr("Cancelled");
+    return TransfersPanel::tr("Running");
+}
+
+void openContainingFolder(const QString &path)
+{
+    if (path.isEmpty())
+        return;
+    QFileInfo info(path);
+    const QString folder = info.exists() ? info.absolutePath()
+                                         : QFileInfo(path).absolutePath();
+    if (!folder.isEmpty())
+        QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
+}
 }
 
 TransfersPanel::TransfersPanel(QWidget *parent)
@@ -29,8 +58,8 @@ TransfersPanel::TransfersPanel(QWidget *parent)
 
     auto *headerRow = new QHBoxLayout;
     m_summary = new QLabel(tr("No active transfers"), container);
-    m_cancelAllBtn = new QPushButton(tr("Cancel All"), container);
-    m_clearFinishedBtn = new QPushButton(tr("Clear Finished"), container);
+    m_cancelAllBtn = new QPushButton(tr("Cancel all"), container);
+    m_clearFinishedBtn = new QPushButton(tr("Clear finished"), container);
     headerRow->addWidget(m_summary, 1);
     headerRow->addWidget(m_cancelAllBtn);
     headerRow->addWidget(m_clearFinishedBtn);
@@ -41,6 +70,7 @@ TransfersPanel::TransfersPanel(QWidget *parent)
     m_tree->setHeaderLabels({tr("Transfer"), tr("Status"), tr("Progress"), tr("Current")});
     m_tree->setRootIsDecorated(false);
     m_tree->setAlternatingRowColors(true);
+    m_tree->setUniformRowHeights(true);
     m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
     m_tree->header()->setSectionResizeMode(ColTitle, QHeaderView::Stretch);
     m_tree->header()->setSectionResizeMode(ColStatus, QHeaderView::ResizeToContents);
@@ -91,6 +121,7 @@ void TransfersPanel::onContextMenuRequested(const QPoint &pos)
 
     const quint64 transferId = item->data(0, TransferIdRole).toULongLong();
     const QString status = item->data(0, StatusRole).toString();
+    const QString path = item->data(0, PathRole).toString();
 
     QMenu menu(this);
     if (!isTerminalStatus(status)) {
@@ -99,6 +130,13 @@ void TransfersPanel::onContextMenuRequested(const QPoint &pos)
             emit cancelTransferRequested(transferId);
         });
     } else {
+        if (status == QLatin1String("completed") && !path.isEmpty()) {
+            auto *show = menu.addAction(Icon::get(QStringLiteral("folder-txt")), tr("Show in folder"));
+            connect(show, &QAction::triggered, this, [path] {
+                openContainingFolder(path);
+            });
+            menu.addSeparator();
+        }
         auto *remove = menu.addAction(Icon::get(QStringLiteral("list-remove")), tr("Remove from list"));
         connect(remove, &QAction::triggered, this, [this, transferId] {
             if (auto *item = m_items.take(transferId)) {
@@ -138,8 +176,14 @@ void TransfersPanel::upsertTransfer(const QJsonObject &info, const QString &stat
         m_items.insert(transferId, item);
     }
 
-    const QString label = info["label"].toString(info["id"].toString());
-    const QString status = statusOverride.isEmpty() ? info["status"].toString() : statusOverride;
+    QString label = info["label"].toString();
+    if (label.isEmpty() && !item->text(ColTitle).isEmpty())
+        label = item->text(ColTitle);
+    if (label.isEmpty())
+        label = info["id"].toString();
+    const QString rawStatus = statusOverride.isEmpty()
+        ? info["status"].toString() : statusOverride;
+    const QString status = rawStatus.isEmpty() ? QStringLiteral("running") : rawStatus;
     const int current = info["current"].toInt();
     const int total = info["total_tracks"].toInt();
     const int failed = info["failed_tracks"].toInt();
@@ -148,14 +192,14 @@ void TransfersPanel::upsertTransfer(const QJsonObject &info, const QString &stat
     const qint64 totalBytes = static_cast<qint64>(info["total_bytes"].toDouble(-1));
 
     item->setText(ColTitle, label);
-    item->setText(ColStatus, status.isEmpty() ? tr("running") : status);
+    item->setText(ColStatus, statusLabel(status, failed));
     item->setData(0, StatusRole, status);
 
     QString progressText;
     if (total > 0)
         progressText = tr("%1/%2").arg(current).arg(total);
     if (totalBytes > 0) {
-        const int percent = static_cast<int>((100.0 * downloaded) / totalBytes);
+        const int percent = qBound(0, static_cast<int>((100.0 * downloaded) / totalBytes), 100);
         progressText += progressText.isEmpty() ? QString() : QStringLiteral("  ");
         progressText += tr("%1%").arg(percent);
     }
@@ -171,6 +215,9 @@ void TransfersPanel::upsertTransfer(const QJsonObject &info, const QString &stat
     else if (status == QLatin1String("completed"))
         currentText = info["path"].toString();
     item->setText(ColCurrent, currentText);
+    item->setToolTip(ColCurrent, currentText);
+    item->setData(0, PathRole, status == QLatin1String("completed")
+        ? info["path"].toString() : QString());
 
     updateSummary();
 }

@@ -31,7 +31,7 @@ public:
 
     void ensureGenresLoaded();
     void setBrowseMode(BrowseMode mode);
-    bool tryHandleDeepShuffleTracks(const QJsonArray &tracks);
+    bool tryHandleDeepShuffleTracks(const QJsonArray &tracks, quint64 requestId);
 
 signals:
     void albumSelected(const QString &albumId);
@@ -79,6 +79,7 @@ private:
     int m_lastGenreComboIndex = 0;
     QSet<qint64> m_multiGenreIds;
     bool m_waitingDeepShuffle = false;
+    quint64 m_deepShuffleRequestId = 0;
     bool m_collectAlbumsForDeepShuffle = false;
     bool m_loadingAlbums = false;
     bool m_loadingPlaylists = false;

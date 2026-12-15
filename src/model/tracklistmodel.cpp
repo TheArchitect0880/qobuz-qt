@@ -176,6 +176,19 @@ void TrackListModel::removeTrack(int row)
     endRemoveRows();
 }
 
+bool TrackListModel::removeTrackByPlaylistId(qint64 playlistTrackId)
+{
+    if (playlistTrackId <= 0)
+        return false;
+    for (int row = 0; row < m_tracks.size(); ++row) {
+        if (m_tracks.at(row).playlistTrackId == playlistTrackId) {
+            removeTrack(row);
+            return true;
+        }
+    }
+    return false;
+}
+
 void TrackListModel::notifyFavChanged(qint64 id)
 {
     for (int r = 0; r < m_tracks.size(); ++r) {
@@ -322,17 +335,28 @@ QVariant TrackListModel::headerData(int section, Qt::Orientation orientation, in
 
 void TrackListModel::sortData(int column, Qt::SortOrder order)
 {
-    auto cmp = [&](const TrackItem &a, const TrackItem &b) -> bool {
-        bool less = false;
+    auto cmp = [column, order](const TrackItem &a, const TrackItem &b) -> bool {
+        int result = 0;
         switch (column) {
-        case ColNumber:   less = a.number   < b.number;   break;
-        case ColTitle:    less = a.title    < b.title;    break;
-        case ColArtist:   less = a.artist   < b.artist;   break;
-        case ColAlbum:    less = a.album    < b.album;    break;
-        case ColDuration: less = a.duration < b.duration; break;
-        default:          less = false;
+        case ColNumber:
+            result = (a.number > b.number) - (a.number < b.number);
+            break;
+        case ColTitle:
+            result = QString::compare(a.title, b.title, Qt::CaseInsensitive);
+            break;
+        case ColArtist:
+            result = QString::compare(a.artist, b.artist, Qt::CaseInsensitive);
+            break;
+        case ColAlbum:
+            result = QString::compare(a.album, b.album, Qt::CaseInsensitive);
+            break;
+        case ColDuration:
+            result = (a.duration > b.duration) - (a.duration < b.duration);
+            break;
+        default:
+            return false;
         }
-        return order == Qt::AscendingOrder ? less : !less;
+        return order == Qt::AscendingOrder ? result < 0 : result > 0;
     };
     std::stable_sort(m_tracks.begin(), m_tracks.end(), cmp);
 }

@@ -7,17 +7,28 @@
 #include <QDialogButtonBox>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QDir>
 #include <QFileDialog>
 #include <QNetworkReply>
+#include <QScrollArea>
 
 SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 {
     setWindowTitle(tr("Settings"));
-    setMinimumWidth(420);
+    setMinimumWidth(460);
+    setMinimumHeight(420);
 
     m_nam = new QNetworkAccessManager(this);
 
     auto *layout = new QVBoxLayout(this);
+
+    auto *scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto *content = new QWidget(scroll);
+    auto *contentLayout = new QVBoxLayout(content);
+    contentLayout->setContentsMargins(4, 4, 4, 4);
+    contentLayout->setSpacing(10);
 
     // --- Playback group ---
     auto *playGroup  = new QGroupBox(tr("Playback"), this);
@@ -46,7 +57,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
     m_gapless->setChecked(AppSettings::instance().gaplessEnabled());
     playLayout->addRow(m_gapless);
 
-    layout->addWidget(playGroup);
+    contentLayout->addWidget(playGroup);
 
     auto *downloadGroup = new QGroupBox(tr("Downloads"), this);
     auto *downloadLayout = new QFormLayout(downloadGroup);
@@ -114,7 +125,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
     m_truncateTo->setSpecialValueText(tr("No limit"));
     downloadLayout->addRow(tr("Filename truncate length:"), m_truncateTo);
 
-    layout->addWidget(downloadGroup);
+    contentLayout->addWidget(downloadGroup);
 
     // --- Last.fm group ---
     auto *lfmGroup  = new QGroupBox(tr("Last.fm Scrobbling"), this);
@@ -153,8 +164,10 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
     connectRow->addWidget(m_lastFmStatus, 1);
     lfmLayout->addRow(connectRow);
 
-    layout->addWidget(lfmGroup);
-    layout->addStretch();
+    contentLayout->addWidget(lfmGroup);
+    contentLayout->addStretch();
+    scroll->setWidget(content);
+    layout->addWidget(scroll, 1);
 
     auto *buttons = new QDialogButtonBox(
         QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -178,7 +191,10 @@ void SettingsDialog::applyChanges()
     AppSettings::instance().setPreferredFormat(m_formatBox->currentData().toInt());
     AppSettings::instance().setReplayGainEnabled(m_replayGain->isChecked());
     AppSettings::instance().setGaplessEnabled(m_gapless->isChecked());
-    AppSettings::instance().setDownloadFolder(m_downloadFolder->text().trimmed());
+    QString downloadFolder = m_downloadFolder->text().trimmed();
+    if (downloadFolder.isEmpty())
+        downloadFolder = QDir::homePath() + QStringLiteral("/StreamripDownloads");
+    AppSettings::instance().setDownloadFolder(downloadFolder);
     AppSettings::instance().setDownloadFormat(m_downloadFormatBox->currentData().toInt());
     AppSettings::instance().setDownloadSourceSubdirectories(m_sourceSubdirs->isChecked());
     AppSettings::instance().setDownloadDiscSubdirectories(m_discSubdirs->isChecked());
@@ -192,6 +208,8 @@ void SettingsDialog::applyChanges()
     AppSettings::instance().setLastFmEnabled(m_lastFmEnabled->isChecked());
     AppSettings::instance().setLastFmApiKey(m_lastFmApiKey->text().trimmed());
     AppSettings::instance().setLastFmApiSecret(m_lastFmApiSecret->text().trimmed());
+    if (!m_newLastFmSessionKey.isEmpty())
+        AppSettings::instance().setLastFmSessionKey(m_newLastFmSessionKey);
 }
 
 void SettingsDialog::onLastFmConnect()
@@ -207,25 +225,27 @@ void SettingsDialog::onLastFmConnect()
         return;
     }
 
-    // Temporarily apply so the scrobbler util can use them for signing
-    AppSettings::instance().setLastFmApiKey(apiKey);
-    AppSettings::instance().setLastFmApiSecret(apiSecret);
-
     m_lastFmConnect->setEnabled(false);
     m_lastFmStatus->setText(tr("Connecting…"));
     m_lastFmStatus->setStyleSheet("color: gray;");
 
     // Reuse LastFmScrobbler::authenticate as a utility (temp instance)
     auto *tmp = new LastFmScrobbler(this);
-    tmp->authenticate(username, password, [this, tmp](bool ok, const QString &err) {
-        tmp->deleteLater();
-        m_lastFmConnect->setEnabled(true);
-        if (ok) {
-            m_lastFmStatus->setText(tr("Connected ✓"));
-            m_lastFmStatus->setStyleSheet("color: green;");
-        } else {
-            m_lastFmStatus->setText(tr("Error: %1").arg(err));
-            m_lastFmStatus->setStyleSheet("color: red;");
-        }
-    });
+    tmp->authenticate(
+        username,
+        password,
+        [this, tmp](bool ok, const QString &err, const QString &sessionKey) {
+            tmp->deleteLater();
+            m_lastFmConnect->setEnabled(true);
+            if (ok) {
+                m_newLastFmSessionKey = sessionKey;
+                m_lastFmStatus->setText(tr("Connected — press OK to save"));
+                m_lastFmStatus->setStyleSheet("color: green;");
+            } else {
+                m_lastFmStatus->setText(tr("Error: %1").arg(err));
+                m_lastFmStatus->setStyleSheet("color: red;");
+            }
+        },
+        apiKey,
+        apiSecret);
 }

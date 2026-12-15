@@ -46,12 +46,18 @@ namespace List
         qint64 playlistId() const { return m_playlistId; }
         /// Provide the user's playlist list for the "Add to playlist" submenu.
         void setUserPlaylists(const QVector<QPair<qint64, QString>> &playlists);
+        qint64 selectedTrackId() const;
+        int verticalScrollPosition() const;
+        void restoreViewState(qint64 trackId, int scrollPosition);
 
     signals:
         void playTrackRequested(qint64 trackId);
         void downloadTracksRequested(const QVector<qint64> &trackIds);
         void addToPlaylistRequested(qint64 trackId, qint64 playlistId);
         void removeFromPlaylistRequested(qint64 playlistId, qint64 playlistTrackId);
+        void favTrackRequested(qint64 trackId, bool favorite);
+        void albumRequested(const QString &albumId);
+        void artistRequested(qint64 artistId);
 
     private:
         TrackListModel   *m_model   = nullptr;

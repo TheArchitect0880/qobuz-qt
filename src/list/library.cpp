@@ -47,10 +47,8 @@ Library::Library(QobuzBackend *backend, QWidget *parent)
         }
         refresh();
     });
-    connect(this, &QTreeWidget::itemClicked,
+    connect(this, &QTreeWidget::itemActivated,
             this, &Library::onItemClicked);
-    connect(this, &QTreeWidget::itemDoubleClicked,
-            this, &Library::onItemDoubleClicked);
     connect(this, &QTreeWidget::customContextMenuRequested,
             this, &Library::onContextMenuRequested);
 }
@@ -92,6 +90,15 @@ void Library::refresh()
         delete m_playlistsNode->takeChild(0);
 
     m_backend->getUserPlaylists();
+}
+
+void Library::clearUserData()
+{
+    while (m_playlistsNode->childCount() > 0)
+        delete m_playlistsNode->takeChild(0);
+    m_openPlaylistId = 0;
+    emit userPlaylistIdsChanged({});
+    emit userPlaylistsChanged({});
 }
 
 void Library::onUserPlaylistsLoaded(const QJsonObject &result)

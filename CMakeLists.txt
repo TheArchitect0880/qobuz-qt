@@ -25,6 +25,11 @@ if (USE_DBUS)
     find_package(Qt6 OPTIONAL_COMPONENTS DBus QUIET)
 endif ()
 
+# Linux OS credential storage (keyring-rs Secret Service) links libdbus.
+if (UNIX AND NOT APPLE)
+    find_library(DBUS_LIBRARY NAMES dbus-1 REQUIRED)
+endif ()
+
 # ----- Rust backend (cargo) -----
 # Don't use find_program — it caches a full path that may differ across machines.
 # 'cargo' is resolved via PATH at build time.
@@ -84,6 +89,20 @@ target_include_directories(playqueue_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(playqueue_test PRIVATE Qt6::Core)
 add_test(NAME playqueue_test COMMAND playqueue_test)
 
+add_executable(tracklistmodel_test
+    tests/tracklistmodel_test.cpp
+    src/model/tracklistmodel.cpp
+    src/model/tracklistmodel.hpp
+)
+target_include_directories(tracklistmodel_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(tracklistmodel_test PRIVATE Qt6::Core Qt6::Gui)
+add_test(NAME tracklistmodel_test COMMAND tracklistmodel_test)
+
+add_test(NAME rust_auth_test
+    COMMAND ${CARGO_CMD} test --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml" --lib
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+
 # Version / app definitions
 target_compile_definitions(qobuz-qt PRIVATE APP_VERSION="v${PROJECT_VERSION}")
 target_compile_definitions(qobuz-qt PRIVATE APP_NAME="${PROJECT_NAME}")
@@ -100,7 +119,7 @@ target_link_libraries(qobuz-qt PRIVATE
 
 # Platform-specific system libs needed by the Rust audio stack (cpal/backend internals)
 if (UNIX AND NOT APPLE)
-    target_link_libraries(qobuz-qt PRIVATE asound)
+    target_link_libraries(qobuz-qt PRIVATE asound ${DBUS_LIBRARY})
 elseif (APPLE)
     find_library(COREAUDIO CoreAudio)
     find_library(AUDIOTOOLBOX AudioToolbox)
