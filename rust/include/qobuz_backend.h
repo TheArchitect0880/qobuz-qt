@@ -68,6 +68,8 @@ enum QobuzEvent {
     EV_FAV_TRACKS_ERR        = 54,
     EV_FAV_ALBUMS_ERR        = 55,
     EV_FAV_ARTISTS_ERR       = 56,
+    EV_TRACK_LYRICS_OK       = 57,
+    EV_TRACK_LYRICS_ERR      = 58,
 };
 
 // Callback signature
@@ -108,6 +110,7 @@ void qobuz_backend_get_fav_artists(QobuzBackendOpaque *backend, uint32_t offset,
 void qobuz_backend_get_user_playlists(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit);
 
 // Playback
+void qobuz_backend_get_track_lyrics(QobuzBackendOpaque *backend, int64_t track_id, uint64_t request_id);
 void    qobuz_backend_play_track(QobuzBackendOpaque *backend, int64_t track_id, int32_t format_id, uint64_t request_id);
 void    qobuz_backend_cancel_playback_request(QobuzBackendOpaque *backend, uint64_t request_id);
 void    qobuz_backend_pause(QobuzBackendOpaque *backend);

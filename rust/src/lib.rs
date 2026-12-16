@@ -87,6 +87,8 @@ pub const EV_AWARD_ALBUMS_ERR: c_int = 53;
 pub const EV_FAV_TRACKS_ERR: c_int = 54;
 pub const EV_FAV_ALBUMS_ERR: c_int = 55;
 pub const EV_FAV_ARTISTS_ERR: c_int = 56;
+pub const EV_TRACK_LYRICS_OK: c_int = 57;
+pub const EV_TRACK_LYRICS_ERR: c_int = 58;
 
 // ---------- Callback ----------
 
@@ -797,6 +799,51 @@ pub unsafe extern "C" fn qobuz_backend_get_dynamic_suggestions(
                     "_request_id": request_id,
                 });
                 call_cb(cb, ud, EV_DYNAMIC_SUGGEST_OK, &empty.to_string());
+            }
+        }
+    });
+}
+
+// ---------- Lyrics ----------
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_get_track_lyrics(
+    ptr: *mut Backend,
+    track_id: i64,
+    request_id: u64,
+) {
+    let inner = &(*ptr).0;
+    let client = inner.client.clone();
+    let cb = inner.cb;
+    let ud = inner.ud;
+    spawn(inner, async move {
+        let result = client.lock().await.get_track_lyrics(track_id).await;
+        match result {
+            Ok(lyrics) => {
+                let out = serde_json::json!({
+                    "track_id": track_id,
+                    "lyrics": lyrics,
+                    "_request_id": request_id,
+                });
+                call_cb(
+                    cb,
+                    ud,
+                    EV_TRACK_LYRICS_OK,
+                    &serde_json::to_string(&out).unwrap_or_default(),
+                );
+            }
+            Err(e) => {
+                let out = serde_json::json!({
+                    "track_id": track_id,
+                    "error": e.to_string(),
+                    "_request_id": request_id,
+                });
+                call_cb(
+                    cb,
+                    ud,
+                    EV_TRACK_LYRICS_ERR,
+                    &serde_json::to_string(&out).unwrap_or_default(),
+                );
             }
         }
     });

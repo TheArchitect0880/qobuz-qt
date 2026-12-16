@@ -11,7 +11,10 @@
 #include <QPainter>
 #include <QPaintEvent>
 #include <QJsonObject>
+#include <QHash>
 #include <QSet>
+
+class LyricsView;
 
 namespace Context
 {
@@ -67,9 +70,16 @@ namespace Context
 
     private slots:
         void onTrackChanged(const QJsonObject &track);
+        void onPositionChanged(quint64 position, quint64 duration);
+        void onLyricsToggled(bool enabled);
+        void onTrackLyricsLoaded(qint64 trackId, const QString &lyrics, quint64 requestId);
+        void onTrackLyricsFailed(qint64 trackId, const QString &error, quint64 requestId);
 
     private:
         void updateFavButton();
+        void requestLyricsForTrack(qint64 trackId);
+        void showCachedLyrics(qint64 trackId);
+        qint64 currentTrackId() const;
 
         QobuzBackend          *m_backend       = nullptr;
         ArtWidget             *m_albumArt      = nullptr;
@@ -78,8 +88,13 @@ namespace Context
         QPushButton           *m_albumBtn      = nullptr;
         QLabel                *m_quality        = nullptr;
         QPushButton           *m_favBtn        = nullptr;
+        QPushButton           *m_lyricsBtn     = nullptr;
+        LyricsView            *m_lyricsView    = nullptr;
         QString                m_currentArtUrl;
         QJsonObject            m_currentTrack;
         QSet<qint64>           m_favTrackIds;
+        QHash<qint64, QString> m_lyricsCache;
+        quint64                m_lyricsRequestId = 0;
+        qint64                 m_lyricsTrackId = 0;
     };
 } // namespace Context

@@ -157,6 +157,19 @@ set_tests_properties(albumgrid_resize_test PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
+add_executable(lyrics_test
+    tests/lyrics_test.cpp
+    src/util/lyrics.hpp
+    src/view/context/lyricsview.cpp
+    src/view/context/lyricsview.hpp
+)
+target_include_directories(lyrics_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(lyrics_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
+add_test(NAME lyrics_test COMMAND lyrics_test)
+set_tests_properties(lyrics_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+)
+
 add_test(NAME rust_auth_test
     COMMAND ${CARGO_CMD} test --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml" --lib
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"

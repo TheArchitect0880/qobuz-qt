@@ -118,7 +118,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
     m_embedArtwork->setChecked(AppSettings::instance().downloadEmbedArtwork());
     downloadLayout->addRow(m_embedArtwork);
 
-    m_fetchLyrics = new QCheckBox(tr("Fetch and embed lyrics when available"), downloadGroup);
+    m_fetchLyrics = new QCheckBox(tr("Fetch and embed lyrics (including synced) when available"), downloadGroup);
     m_fetchLyrics->setChecked(AppSettings::instance().downloadFetchLyrics());
     downloadLayout->addRow(m_fetchLyrics);
 

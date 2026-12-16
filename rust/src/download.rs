@@ -9,7 +9,7 @@ use aes::Aes128;
 use anyhow::{Context, Result};
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
-use id3::{frame::{Comment, ExtendedText, Lyrics as Id3Lyrics, Picture, PictureType}, TagLike, Version};
+use id3::{frame::{Comment, ExtendedText, Lyrics as Id3Lyrics, Picture, PictureType, SynchronisedLyrics, SynchronisedLyricsType, TimestampFormat}, TagLike, Version};
 use metaflac::block::PictureType as FlacPictureType;
 use serde::{Deserialize, Serialize};
 use tokio::fs;
@@ -192,6 +192,59 @@ fn non_empty(value: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn parse_lrc_timestamp(tag: &str) -> Option<u32> {
+    let (minutes, seconds) = tag.trim().split_once(':')?;
+    let minutes: u32 = minutes.trim().parse().ok()?;
+    let seconds = seconds.trim();
+    let fraction_separator = seconds.find(|c| c == '.' || c == ',');
+    let (seconds_part, fraction) = match fraction_separator {
+        Some(index) => (&seconds[..index], &seconds[index + 1..]),
+        None => (seconds, ""),
+    };
+    let seconds: u32 = seconds_part.trim().parse().ok()?;
+    if seconds >= 60 || fraction.len() > 3 || !fraction.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let millis = match fraction.len() {
+        0 => 0,
+        1 => fraction.parse::<u32>().ok()? * 100,
+        2 => fraction.parse::<u32>().ok()? * 10,
+        3 => fraction.parse::<u32>().ok()?,
+        _ => return None,
+    };
+    Some(minutes * 60_000 + seconds * 1000 + millis)
+}
+
+/// Extract timed lines from an LRC transcript for ID3 SYLT frames.
+fn parse_lrc_timestamps(lyrics: &str) -> Vec<(u32, String)> {
+    let mut entries: Vec<(u32, String)> = Vec::new();
+    for raw in lyrics.lines() {
+        let mut rest = raw.trim();
+        let mut stamps: Vec<u32> = Vec::new();
+        while let Some(stripped) = rest.strip_prefix('[') {
+            let Some(end) = stripped.find(']') else {
+                break;
+            };
+            let tag = &stripped[..end];
+            let Some(ms) = parse_lrc_timestamp(tag) else {
+                stamps.clear();
+                break;
+            };
+            stamps.push(ms);
+            rest = stripped[end + 1..].trim_start();
+        }
+        let text = rest.trim().to_string();
+        if stamps.is_empty() || text.is_empty() {
+            continue;
+        }
+        for ms in stamps {
+            entries.push((ms, text.clone()));
+        }
+    }
+    entries.sort_by_key(|(ms, _)| *ms);
+    entries
 }
 
 fn format_replaygain_gain(value: f64) -> Option<String> {
@@ -976,11 +1029,22 @@ fn tag_mp3_file(path: &Path, meta: &TagMetadata, cover_path: Option<&Path>) -> R
     );
     if let Some(lyrics) = &meta.lyrics {
         tag.remove_all_lyrics();
+        tag.remove("SYLT");
         tag.add_frame(Id3Lyrics {
             lang: "eng".to_string(),
             description: String::new(),
             text: lyrics.clone(),
         });
+        let synced = parse_lrc_timestamps(lyrics);
+        if !synced.is_empty() {
+            tag.add_frame(SynchronisedLyrics {
+                lang: "eng".to_string(),
+                timestamp_format: TimestampFormat::Ms,
+                content_type: SynchronisedLyricsType::Lyrics,
+                description: String::new(),
+                content: synced,
+            });
+        }
     }
     tag.remove_all_pictures();
     if let Some(cover_path) = cover_path {
@@ -1287,6 +1351,22 @@ mod metadata_tests {
     }
 
     #[test]
+    fn parses_lrc_timestamps_for_native_synced_tags() {
+        let entries = parse_lrc_timestamps(
+            "[00:01.00]Hello\n[00:05.250]World\n[00:05.25][00:09.5]Again\n[00:07.00]",
+        );
+        assert_eq!(
+            entries,
+            vec![
+                (1000, "Hello".to_string()),
+                (5250, "World".to_string()),
+                (5250, "Again".to_string()),
+                (9500, "Again".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn temporary_download_paths_are_unique_and_local() {
         let output = std::path::Path::new("/music/Album/Song.flac");
         let first = temp_download_path(output);
@@ -1425,6 +1505,9 @@ mod metadata_tests {
                 tag.lyrics().next().map(|lyrics| lyrics.text.as_str()),
                 Some("[00:01.00]Hello")
             );
+            let synced = tag.synchronised_lyrics().next().unwrap();
+            assert_eq!(synced.timestamp_format, TimestampFormat::Ms);
+            assert_eq!(synced.content, vec![(1000, "Hello".to_string())]);
             assert!(tag.extended_texts().any(|text| {
                 text.description == "BARCODE" && text.value == "0602488154758"
             }));

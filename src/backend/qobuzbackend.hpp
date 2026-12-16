@@ -72,6 +72,7 @@ public:
     void getFavAlbums(quint32 offset = 0, quint32 limit = 100);
     void getFavArtists(quint32 offset = 0, quint32 limit = 100);
     void getUserPlaylists(quint32 offset = 0, quint32 limit = 350);
+    quint64 getTrackLyrics(qint64 trackId);
 
     // --- playback options ---
     void setReplayGain(bool enabled);
@@ -169,6 +170,8 @@ signals:
 
     // playback
     void trackChanged(const QJsonObject &track);
+    void trackLyricsLoaded(qint64 trackId, const QString &lyrics, quint64 requestId);
+    void trackLyricsFailed(qint64 trackId, const QString &error, quint64 requestId);
     void stateChanged(const QString &state);
     void positionChanged(quint64 position, quint64 duration);
     void trackFinished();

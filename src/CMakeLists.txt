@@ -25,6 +25,8 @@ target_sources(qobuz-qt PRIVATE
     view/transferspanel.cpp
     view/context/view.hpp
     view/context/view.cpp
+    view/context/lyricsview.hpp
+    view/context/lyricsview.cpp
     view/queuepanel.hpp
     view/queuepanel.cpp
     view/albumlistview.hpp
@@ -72,6 +74,7 @@ target_sources(qobuz-qt PRIVATE
     util/artworkcache.hpp
     util/artworkcache.cpp
     util/icon.hpp
+    util/lyrics.hpp
     util/settings.hpp
     util/style.hpp
     util/albumqueuehelper.hpp

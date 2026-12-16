@@ -319,6 +319,13 @@ void QobuzBackend::getUserPlaylists(quint32 offset, quint32 limit)
     qobuz_backend_get_user_playlists(m_backend, offset, limit);
 }
 
+quint64 QobuzBackend::getTrackLyrics(qint64 trackId)
+{
+    const quint64 requestId = m_nextRequestId++;
+    qobuz_backend_get_track_lyrics(m_backend, trackId, requestId);
+    return requestId;
+}
+
 // ---- playback options ----
 
 void QobuzBackend::setReplayGain(bool enabled)
@@ -666,6 +673,18 @@ void QobuzBackend::onEvent(int eventType, const QString &json)
         break;
     case EV_TRACK_CHANGED:
         emit trackChanged(obj);
+        break;
+    case EV_TRACK_LYRICS_OK:
+        emit trackLyricsLoaded(
+            static_cast<qint64>(obj["track_id"].toDouble()),
+            obj["lyrics"].toString(),
+            static_cast<quint64>(obj["_request_id"].toDouble()));
+        break;
+    case EV_TRACK_LYRICS_ERR:
+        emit trackLyricsFailed(
+            static_cast<qint64>(obj["track_id"].toDouble()),
+            obj["error"].toString(),
+            static_cast<quint64>(obj["_request_id"].toDouble()));
         break;
     case EV_STATE_CHANGED:
         emit stateChanged(obj["state"].toString());
