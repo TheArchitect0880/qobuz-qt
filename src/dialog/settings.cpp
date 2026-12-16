@@ -118,6 +118,10 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
     m_embedArtwork->setChecked(AppSettings::instance().downloadEmbedArtwork());
     downloadLayout->addRow(m_embedArtwork);
 
+    m_fetchLyrics = new QCheckBox(tr("Fetch and embed lyrics when available"), downloadGroup);
+    m_fetchLyrics->setChecked(AppSettings::instance().downloadFetchLyrics());
+    downloadLayout->addRow(m_fetchLyrics);
+
     m_truncateTo = new QSpinBox(downloadGroup);
     m_truncateTo->setMinimum(0);
     m_truncateTo->setMaximum(255);
@@ -204,6 +208,7 @@ void SettingsDialog::applyChanges()
     AppSettings::instance().setDownloadRestrictCharacters(m_restrictCharacters->isChecked());
     AppSettings::instance().setDownloadSaveArtwork(m_saveArtwork->isChecked());
     AppSettings::instance().setDownloadEmbedArtwork(m_embedArtwork->isChecked());
+    AppSettings::instance().setDownloadFetchLyrics(m_fetchLyrics->isChecked());
     AppSettings::instance().setDownloadTruncateTo(m_truncateTo->value());
     AppSettings::instance().setLastFmEnabled(m_lastFmEnabled->isChecked());
     AppSettings::instance().setLastFmApiKey(m_lastFmApiKey->text().trimmed());

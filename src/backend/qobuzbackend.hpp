@@ -59,15 +59,18 @@ public:
     /// Drop stale album/artist/playlist navigation responses after leaving a page.
     void invalidatePendingNavigation();
     void getGenres();
-    void getFeaturedAlbums(const QString &genreIds, const QString &kind, quint32 limit = 50, quint32 offset = 0);
-    void getFeaturedPlaylists(const QString &genreIds, const QString &kind, quint32 limit = 25, quint32 offset = 0);
-    void discoverPlaylists(const QString &genreIds, const QString &tags = QString(), quint32 limit = 25, quint32 offset = 0);
-    void searchPlaylists(const QString &query, quint32 limit = 8, quint32 offset = 0);
+    quint64 getFeaturedAlbums(const QString &genreIds, const QString &kind, quint32 limit = 50, quint32 offset = 0);
+    quint64 getFeaturedPlaylists(const QString &genreIds, const QString &kind, quint32 limit = 25, quint32 offset = 0);
+    quint64 discoverPlaylists(const QString &genreIds, const QString &tags = QString(), quint32 limit = 25, quint32 offset = 0);
+    quint64 searchPlaylists(const QString &query, quint32 limit = 8, quint32 offset = 0);
+    quint64 getAwards(quint32 limit = 50, quint32 offset = 0);
+    quint64 getAwardAlbums(const QString &awardId, const QString &genreIds = QString(),
+                        quint32 limit = 100, quint32 offset = 0);
 
     // --- favorites ---
     void getFavTracks(quint32 offset = 0, quint32 limit = 500);
-    void getFavAlbums(quint32 offset = 0, quint32 limit = 200);
-    void getFavArtists(quint32 offset = 0, quint32 limit = 200);
+    void getFavAlbums(quint32 offset = 0, quint32 limit = 100);
+    void getFavArtists(quint32 offset = 0, quint32 limit = 100);
     void getUserPlaylists(quint32 offset = 0, quint32 limit = 350);
 
     // --- playback options ---
@@ -78,6 +81,8 @@ public:
 
     // --- playlist management ---
     void createPlaylist(const QString &name);
+    void renamePlaylist(qint64 playlistId, const QString &name);
+    void duplicatePlaylist(qint64 playlistId, const QString &newName);
     void deletePlaylist(qint64 playlistId);
     void addTrackToPlaylist(qint64 playlistId, qint64 trackId);
     void deleteTrackFromPlaylist(qint64 playlistId, qint64 playlistTrackId);
@@ -139,8 +144,15 @@ signals:
     void featuredPlaylistsLoaded(const QJsonObject &result);
     void discoverPlaylistsLoaded(const QJsonObject &result);
     void playlistSearchLoaded(const QJsonObject &result);
+    void awardsLoaded(const QJsonObject &result);
+    void awardsFailed(const QString &error, int offset);
+    void awardAlbumsLoaded(const QJsonObject &result);
+    void awardAlbumsFailed(const QString &awardId, const QString &genreIds,
+                           int offset, const QString &error, quint64 requestId);
     void playlistLoaded(const QJsonObject &playlist);
     void playlistCreated(const QJsonObject &playlist);
+    void playlistUpdated(qint64 playlistId, const QString &name);
+    void playlistDuplicated(const QJsonObject &playlist);
     void playlistDeleted(const QJsonObject &result);
     void playlistTrackAdded(qint64 playlistId);
     void playlistSubscribed(qint64 playlistId);
@@ -150,6 +162,9 @@ signals:
     void favTracksLoaded(const QJsonObject &result);
     void favAlbumsLoaded(const QJsonObject &result);
     void favArtistsLoaded(const QJsonObject &result);
+    void favTracksFailed(const QString &error, int offset);
+    void favAlbumsFailed(const QString &error, int offset);
+    void favArtistsFailed(const QString &error, int offset);
     void userPlaylistsLoaded(const QJsonObject &result);
 
     // playback

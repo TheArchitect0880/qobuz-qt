@@ -3,25 +3,45 @@
 #include "../backend/qobuzbackend.hpp"
 #include "../util/settings.hpp"
 
-#include <QTreeWidget>
-#include <QVector>
+#include <QHash>
 #include <QPair>
-#include <QString>
 #include <QSet>
+#include <QString>
+#include <QVector>
+#include <QWidget>
+
+class QLineEdit;
+class QTreeWidget;
+class QTreeWidgetItem;
 
 namespace List
 {
-    /// Left-sidebar library tree — mirrors List::Library from spotify-qt.
-    /// Shows: Favorites (tracks, albums, artists) and Playlists.
-    class Library : public QTreeWidget
+    /// Left-sidebar library panel with favorite pages, playlists, and browse shortcuts.
+    class Library : public QWidget
     {
         Q_OBJECT
 
     public:
+        enum class ActiveItem {
+            None,
+            FavTracks,
+            FavAlbums,
+            FavArtists,
+            Playlist,
+            BrowseGenres,
+            BrowseAwards,
+            BrowsePlaylists,
+        };
+
         explicit Library(QobuzBackend *backend, QWidget *parent = nullptr);
 
         void refresh();
         void clearUserData();
+
+        void setFavTrackCount(int count);
+        void setFavAlbumCount(int count);
+        void setFavArtistCount(int count);
+        void setActiveItem(ActiveItem item, qint64 playlistId = 0);
 
     signals:
         /// Emitted when the user selects a node that should load tracks.
@@ -29,9 +49,12 @@ namespace List
         void favAlbumsRequested();
         void favArtistsRequested();
         void browseGenresRequested();
+        void browseAwardsRequested();
         void browsePlaylistsRequested();
         void playlistRequested(qint64 playlistId, const QString &name);
         void playlistDownloadRequested(qint64 playlistId, const QString &name);
+        void playlistRenameRequested(qint64 playlistId, const QString &name);
+        void playlistDuplicateRequested(qint64 playlistId, const QString &name);
         /// Emitted after playlists are loaded so others can cache the list.
         void userPlaylistsChanged(const QVector<QPair<qint64, QString>> &playlists);
         /// Emitted with all user playlist IDs (owned + subscribed).
@@ -41,18 +64,48 @@ namespace List
 
     private slots:
         void onUserPlaylistsLoaded(const QJsonObject &result);
-        void onItemClicked(QTreeWidgetItem *item, int column);
-        void onItemDoubleClicked(QTreeWidgetItem *item, int column);
+        void onItemActivated(QTreeWidgetItem *item, int column);
         void onContextMenuRequested(const QPoint &pos);
+        void onFilterChanged(const QString &text);
 
     private:
         QobuzBackend *m_backend = nullptr;
+        QLineEdit    *m_filterEdit = nullptr;
+        QTreeWidget  *m_tree = nullptr;
 
-        QTreeWidgetItem *m_myLibNode     = nullptr;
-        QTreeWidgetItem *m_playlistsNode = nullptr;
-        QTreeWidgetItem *m_browseNode    = nullptr;
-        qint64           m_openPlaylistId = 0;
+        QTreeWidgetItem *m_myLibNode        = nullptr;
+        QTreeWidgetItem *m_favTracksNode    = nullptr;
+        QTreeWidgetItem *m_favAlbumsNode    = nullptr;
+        QTreeWidgetItem *m_favArtistsNode   = nullptr;
+        QTreeWidgetItem *m_playlistsNode    = nullptr;
+        QTreeWidgetItem *m_browseNode       = nullptr;
+        QTreeWidgetItem *m_genresNode       = nullptr;
+        QTreeWidgetItem *m_awardsNode       = nullptr;
+        QTreeWidgetItem *m_browsePlaylistsNode = nullptr;
+
+        QHash<qint64, QTreeWidgetItem *> m_playlistItems;
+
+        int m_favTrackCount  = -1;
+        int m_favAlbumCount  = -1;
+        int m_favArtistCount = -1;
+        qint64 m_openPlaylistId = 0;
+
+        ActiveItem m_activeItem = ActiveItem::None;
+        qint64     m_activePlaylistId = 0;
+
+        QString m_lastActivatedKey;
+        qint64  m_lastActivatedMs = 0;
+
+        bool m_myLibExpanded     = true;
+        bool m_playlistsExpanded = true;
+        bool m_browseExpanded    = true;
 
         void buildStaticNodes();
+        void updateCount(QTreeWidgetItem *item, int count);
+        void updatePlaylistCount();
+        void updateActiveSelection();
+        void applyFilter();
+        void restoreExpansionStates();
+        void activateItem(QTreeWidgetItem *item);
     };
 }

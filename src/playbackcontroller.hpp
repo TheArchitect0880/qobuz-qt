@@ -26,6 +26,7 @@ public:
 
 signals:
     void errorOccurred(const QString &message);
+    void playbackRequested();
 
 private slots:
     void onPlaybackStarted(quint64 requestId, qint64 trackId);

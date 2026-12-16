@@ -28,6 +28,7 @@ namespace SidePanel
         void clearResults();
         void setUserPlaylists(const QVector<QPair<qint64, QString>> &playlists);
         void setFavTrackIds(const QSet<qint64> &ids) { m_favTrackIds = ids; }
+        void setFavAlbumIds(const QSet<QString> &ids) { m_favAlbumIds = ids; }
 
     signals:
         void albumSelected(const QString &albumId);
@@ -36,6 +37,9 @@ namespace SidePanel
         void addToPlaylistRequested(qint64 trackId, qint64 playlistId);
         void favTrackRequested(qint64 trackId, bool favorite);
         void favAlbumRequested(const QString &albumId);
+        void unfavAlbumRequested(const QString &albumId);
+        void downloadTrackRequested(qint64 trackId);
+        void downloadAlbumRequested(const QString &albumId);
 
     private slots:
         void onSearchResult(const QJsonObject &result);
@@ -58,10 +62,13 @@ namespace SidePanel
         QTreeWidget      *m_artistResults = nullptr;
         QVector<QPair<qint64, QString>> m_userPlaylists;
         QSet<qint64>      m_favTrackIds;
+        QSet<QString>     m_favAlbumIds;
         quint64           m_searchRequestId = 0;
         bool              m_pendingSearch = false;
         bool              m_pendingPopular = false;
         QString           m_searchError;
+        QString           m_lastActivatedKey;
+        qint64            m_lastActivatedMs = 0;
 
         void updateSearchStatus();
 
@@ -91,6 +98,9 @@ namespace SidePanel
         void addToPlaylistRequested(qint64 trackId, qint64 playlistId);
         void favTrackRequested(qint64 trackId, bool favorite);
         void favAlbumRequested(const QString &albumId);
+        void unfavAlbumRequested(const QString &albumId);
+        void downloadTrackRequested(qint64 trackId);
+        void downloadAlbumRequested(const QString &albumId);
 
     private:
         SearchTab *m_search = nullptr;

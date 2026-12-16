@@ -1,10 +1,11 @@
 #include "maintoolbar.hpp"
+#include "../util/album.hpp"
 #include "../util/settings.hpp"
 #include "../util/trackinfo.hpp"
 #include "../util/albumqueuehelper.hpp"
+#include "../util/artworkcache.hpp"
 #include "../model/tracklistmodel.hpp"
 
-#include <QNetworkRequest>
 #include <QResizeEvent>
 #include <QMouseEvent>
 #include <QMenu>
@@ -23,9 +24,17 @@ MainToolBar::MainToolBar(QobuzBackend *backend, PlayQueue *queue, PlaybackContro
     setContextMenuPolicy(Qt::PreventContextMenu);
     setIconSize(QSize(22, 22));
 
-    m_nam = new QNetworkAccessManager(this);
     m_albumQueueHelper = new AlbumQueueHelper(m_backend, m_queue, this);
-    connect(m_nam, &QNetworkAccessManager::finished, this, &MainToolBar::onAlbumArtReady);
+    connect(&ArtworkCache::instance(), &ArtworkCache::loaded, this,
+            [this](const QString &url, const QPixmap &pixmap) {
+        if (url == m_currentArtUrl)
+            setArtworkPixmap(pixmap);
+    });
+    connect(&ArtworkCache::instance(), &ArtworkCache::failed, this,
+            [this](const QString &url) {
+        if (url == m_currentArtUrl)
+            setArtworkPlaceholder();
+    });
 
     // ---- Back / Forward ----
     m_backAction = addAction(Icon::get(QStringLiteral("go-previous")), tr("Back"));
@@ -45,7 +54,7 @@ MainToolBar::MainToolBar(QobuzBackend *backend, PlayQueue *queue, PlaybackContro
     m_artLabel->setFixedSize(36, 36);
     m_artLabel->setScaledContents(true);
     m_artLabel->setStyleSheet("border: 1px solid #444; background: #1a1a1a; border-radius: 3px;");
-    m_artLabel->setPixmap(QIcon(":/res/icons/view-media-album-cover.svg").pixmap(32, 32));
+    setArtworkPlaceholder();
     m_artLabel->setCursor(Qt::PointingHandCursor);
     m_artLabel->installEventFilter(this);
     addWidget(m_artLabel);
@@ -64,7 +73,8 @@ MainToolBar::MainToolBar(QobuzBackend *backend, PlayQueue *queue, PlaybackContro
 
         const qint64 trackId = static_cast<qint64>(m_currentTrack["id"].toDouble());
         const QString albumId  = m_currentTrack["album"].toObject()["id"].toString();
-        const QString albumTitle = m_currentTrack["album"].toObject()["title"].toString();
+        const QString albumTitle = AlbumInfo::displayTitle(
+            m_currentTrack["album"].toObject());
         const qint64  artistId = static_cast<qint64>(
             m_currentTrack["performer"].toObject()["id"].toDouble());
         const QString artistName = m_currentTrack["performer"].toObject()["name"].toString();
@@ -287,14 +297,24 @@ void MainToolBar::setCurrentTrack(const QJsonObject &track)
         m_trackLabel->setToolTip(QStringLiteral("%1\n%2").arg(title, artist));
     }
 
-    const QString artUrl = track["album"].toObject()["image"].toObject()["small"].toString();
+    const QJsonObject image = track["album"].toObject()["image"].toObject();
+    QString artUrl = image["small"].toString();
+    if (artUrl.isEmpty())
+        artUrl = image["thumbnail"].toString();
+    if (artUrl.isEmpty())
+        artUrl = image["large"].toString();
     if (artUrl.isEmpty()) {
         m_currentArtUrl.clear();
-        m_artLabel->setPixmap(QIcon(":/res/icons/view-media-album-cover.svg").pixmap(32, 32));
+        setArtworkPlaceholder();
     } else if (artUrl != m_currentArtUrl) {
         m_currentArtUrl = artUrl;
-        m_artLabel->setPixmap(QIcon(":/res/icons/view-media-album-cover.svg").pixmap(32, 32));
-        fetchAlbumArt(artUrl);
+        const QPixmap cached = ArtworkCache::instance().pixmap(artUrl);
+        if (!cached.isNull()) {
+            setArtworkPixmap(cached);
+        } else {
+            setArtworkPlaceholder();
+            ArtworkCache::instance().request(artUrl);
+        }
     }
 }
 
@@ -433,23 +453,23 @@ void MainToolBar::onAutoplayToggled(bool checked)
     AppSettings::instance().setAutoplayEnabled(checked);
 }
 
-void MainToolBar::fetchAlbumArt(const QString &url)
+void MainToolBar::setArtworkPixmap(const QPixmap &pixmap)
 {
-    m_nam->get(QNetworkRequest(QUrl(url)));
-}
-
-void MainToolBar::onAlbumArtReady(QNetworkReply *reply)
-{
-    reply->deleteLater();
-    if (reply->url().toString() != m_currentArtUrl)
-        return;
-    if (reply->error() != QNetworkReply::NoError) {
-        m_artLabel->setPixmap(QIcon(":/res/icons/view-media-album-cover.svg").pixmap(32, 32));
+    if (pixmap.isNull()) {
+        setArtworkPlaceholder();
         return;
     }
-    QPixmap pix;
-    if (pix.loadFromData(reply->readAll()))
-        m_artLabel->setPixmap(pix);
-    else
-        m_artLabel->setPixmap(QIcon(":/res/icons/view-media-album-cover.svg").pixmap(32, 32));
+    const int target = qMax(1, qRound(m_artLabel->width() * devicePixelRatioF()));
+    const QPixmap scaled = pixmap.scaled(target, target,
+                                         Qt::KeepAspectRatioByExpanding,
+                                         Qt::SmoothTransformation);
+    m_artLabel->setPixmap(scaled);
+}
+
+void MainToolBar::setArtworkPlaceholder()
+{
+    const int target = qMax(1, qRound(m_artLabel->width() * devicePixelRatioF()));
+    QPixmap pixmap = QIcon(QStringLiteral(":/res/icons/view-media-album-cover.svg"))
+                         .pixmap(QSize(target, target));
+    m_artLabel->setPixmap(pixmap);
 }

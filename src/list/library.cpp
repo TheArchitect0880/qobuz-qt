@@ -1,11 +1,24 @@
 #include "library.hpp"
+#include "../util/icon.hpp"
 
+#include <QAction>
+#include <QDateTime>
+#include <QFont>
 #include <QHeaderView>
+#include <QIcon>
+#include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonObject>
-#include <QInputDialog>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QSignalBlocker>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
+#include <QVBoxLayout>
+
+#include <algorithm>
 
 namespace List
 {
@@ -16,21 +29,64 @@ static constexpr int NameRole    = Qt::UserRole + 3;
 static constexpr int IsOwnerRole = Qt::UserRole + 4;
 
 enum NodeType {
+    NodeGroup = 0,
     NodeFavTracks,
     NodeFavAlbums,
     NodeFavArtists,
     NodePlaylist,
     NodeBrowseGenres,
+    NodeBrowseAwards,
     NodeBrowsePlaylists,
 };
 
+namespace
+{
+QString menuLabel(QString text)
+{
+    return text.replace(QLatin1Char('&'), QStringLiteral("&&"));
+}
+}
+
 Library::Library(QobuzBackend *backend, QWidget *parent)
-    : QTreeWidget(parent)
+    : QWidget(parent)
     , m_backend(backend)
 {
-    setHeaderHidden(true);
-    setRootIsDecorated(true);
-    setContextMenuPolicy(Qt::CustomContextMenu);
+    m_myLibExpanded = AppSettings::instance().librarySectionExpanded(
+        QStringLiteral("my_library"), true);
+    m_playlistsExpanded = AppSettings::instance().librarySectionExpanded(
+        QStringLiteral("playlists"), true);
+    m_browseExpanded = AppSettings::instance().librarySectionExpanded(
+        QStringLiteral("browse"), true);
+
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    m_filterEdit = new QLineEdit(this);
+    m_filterEdit->setPlaceholderText(tr("Filter library…"));
+    m_filterEdit->setClearButtonEnabled(true);
+    m_filterEdit->setAccessibleName(tr("Filter library"));
+    auto *filterWrap = new QWidget(this);
+    auto *filterLayout = new QVBoxLayout(filterWrap);
+    filterLayout->setContentsMargins(6, 6, 6, 4);
+    filterLayout->addWidget(m_filterEdit);
+    layout->addWidget(filterWrap);
+
+    m_tree = new QTreeWidget(this);
+    m_tree->setColumnCount(2);
+    m_tree->setHeaderHidden(true);
+    m_tree->setRootIsDecorated(true);
+    m_tree->setIndentation(14);
+    m_tree->setUniformRowHeights(true);
+    m_tree->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_tree->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_tree->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_tree->setIconSize(QSize(16, 16));
+    m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_tree->header()->setStretchLastSection(false);
+    m_tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    layout->addWidget(m_tree, 1);
 
     buildStaticNodes();
 
@@ -47,48 +103,100 @@ Library::Library(QobuzBackend *backend, QWidget *parent)
         }
         refresh();
     });
-    connect(this, &QTreeWidget::itemActivated,
-            this, &Library::onItemClicked);
-    connect(this, &QTreeWidget::customContextMenuRequested,
+    connect(m_tree, &QTreeWidget::itemClicked,
+            this, &Library::onItemActivated);
+    connect(m_tree, &QTreeWidget::itemActivated,
+            this, &Library::onItemActivated);
+    connect(m_tree, &QTreeWidget::customContextMenuRequested,
             this, &Library::onContextMenuRequested);
+    connect(m_filterEdit, &QLineEdit::textChanged,
+            this, &Library::onFilterChanged);
+    connect(m_tree, &QTreeWidget::itemExpanded, this, [this](QTreeWidgetItem *item) {
+        if (!m_filterEdit->text().trimmed().isEmpty())
+            return;
+        if (item == m_myLibNode) {
+            m_myLibExpanded = true;
+            AppSettings::instance().setLibrarySectionExpanded(QStringLiteral("my_library"), true);
+        } else if (item == m_playlistsNode) {
+            m_playlistsExpanded = true;
+            AppSettings::instance().setLibrarySectionExpanded(QStringLiteral("playlists"), true);
+        } else if (item == m_browseNode) {
+            m_browseExpanded = true;
+            AppSettings::instance().setLibrarySectionExpanded(QStringLiteral("browse"), true);
+        }
+    });
+    connect(m_tree, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem *item) {
+        if (!m_filterEdit->text().trimmed().isEmpty())
+            return;
+        if (item == m_myLibNode) {
+            m_myLibExpanded = false;
+            AppSettings::instance().setLibrarySectionExpanded(QStringLiteral("my_library"), false);
+        } else if (item == m_playlistsNode) {
+            m_playlistsExpanded = false;
+            AppSettings::instance().setLibrarySectionExpanded(QStringLiteral("playlists"), false);
+        } else if (item == m_browseNode) {
+            m_browseExpanded = false;
+            AppSettings::instance().setLibrarySectionExpanded(QStringLiteral("browse"), false);
+        }
+    });
 }
 
 void Library::buildStaticNodes()
 {
+    auto makeGroup = [this](const QString &name, const QString &iconName) {
+        auto *item = new QTreeWidgetItem(m_tree, QStringList{name});
+        item->setData(0, TypeRole, NodeGroup);
+        item->setData(0, NameRole, name);
+        item->setIcon(0, Icon::get(iconName));
+        QFont font = item->font(0);
+        font.setBold(true);
+        item->setFont(0, font);
+        item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
+        item->setForeground(1, QColor("#9a9a9a"));
+        item->setFlags(item->flags() & ~Qt::ItemIsSelectable);
+        return item;
+    };
+
+    auto makeLeaf = [](QTreeWidgetItem *parent, const QString &name,
+                       const QString &iconName, int type) {
+        auto *item = new QTreeWidgetItem(parent, QStringList{name});
+        item->setData(0, TypeRole, type);
+        item->setData(0, NameRole, name);
+        item->setIcon(0, Icon::get(iconName));
+        item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
+        item->setForeground(1, QColor("#9a9a9a"));
+        return item;
+    };
+
     // My Library
-    m_myLibNode = new QTreeWidgetItem(this, QStringList{tr("My Library")});
-    m_myLibNode->setExpanded(true);
+    m_myLibNode = makeGroup(tr("My Library"), QStringLiteral("starred-symbolic"));
+    m_myLibNode->setExpanded(m_myLibExpanded);
 
-    auto *tracksItem = new QTreeWidgetItem(m_myLibNode, QStringList{tr("Favorite Tracks")});
-    tracksItem->setData(0, TypeRole, NodeFavTracks);
-
-    auto *albumsItem = new QTreeWidgetItem(m_myLibNode, QStringList{tr("Favorite Albums")});
-    albumsItem->setData(0, TypeRole, NodeFavAlbums);
-
-    auto *artistsItem = new QTreeWidgetItem(m_myLibNode, QStringList{tr("Favorite Artists")});
-    artistsItem->setData(0, TypeRole, NodeFavArtists);
+    m_favTracksNode = makeLeaf(m_myLibNode, tr("Favorite Tracks"),
+                               QStringLiteral("view-media-track"), NodeFavTracks);
+    m_favAlbumsNode = makeLeaf(m_myLibNode, tr("Favorite Albums"),
+                               QStringLiteral("view-media-album-cover"), NodeFavAlbums);
+    m_favArtistsNode = makeLeaf(m_myLibNode, tr("Favorite Artists"),
+                                QStringLiteral("view-media-artist"), NodeFavArtists);
 
     // Playlists
-    m_playlistsNode = new QTreeWidgetItem(this, QStringList{tr("Playlists")});
-    m_playlistsNode->setExpanded(true);
+    m_playlistsNode = makeGroup(tr("Playlists"), QStringLiteral("view-media-playlist"));
+    m_playlistsNode->setExpanded(m_playlistsExpanded);
 
     // Browse
-    m_browseNode = new QTreeWidgetItem(this, QStringList{tr("Browse")});
-    m_browseNode->setExpanded(true);
+    m_browseNode = makeGroup(tr("Browse"), QStringLiteral("edit-find"));
+    m_browseNode->setExpanded(m_browseExpanded);
 
-    auto *genresItem = new QTreeWidgetItem(m_browseNode, QStringList{tr("Genres")});
-    genresItem->setData(0, TypeRole, NodeBrowseGenres);
-
-    auto *playlistsItem = new QTreeWidgetItem(m_browseNode, QStringList{tr("Playlists")});
-    playlistsItem->setData(0, TypeRole, NodeBrowsePlaylists);
+    m_genresNode = makeLeaf(m_browseNode, tr("Genres"),
+                            QStringLiteral("media-optical-audio"), NodeBrowseGenres);
+    m_awardsNode = makeLeaf(m_browseNode, tr("Awards"),
+                            QStringLiteral("starred-symbolic"), NodeBrowseAwards);
+    m_browsePlaylistsNode = makeLeaf(m_browseNode, tr("Playlists"),
+                                     QStringLiteral("view-media-playlist"), NodeBrowsePlaylists);
 }
 
 void Library::refresh()
 {
-    // Remove old playlist children
-    while (m_playlistsNode->childCount() > 0)
-        delete m_playlistsNode->takeChild(0);
-
     m_backend->getUserPlaylists();
 }
 
@@ -96,40 +204,147 @@ void Library::clearUserData()
 {
     while (m_playlistsNode->childCount() > 0)
         delete m_playlistsNode->takeChild(0);
+    m_playlistItems.clear();
     m_openPlaylistId = 0;
+    m_activeItem = ActiveItem::None;
+    m_activePlaylistId = 0;
+    m_lastActivatedKey.clear();
+    m_favTrackCount = -1;
+    m_favAlbumCount = -1;
+    m_favArtistCount = -1;
+    updateCount(m_favTracksNode, -1);
+    updateCount(m_favAlbumsNode, -1);
+    updateCount(m_favArtistsNode, -1);
+    updatePlaylistCount();
+    {
+        const QSignalBlocker blocker(m_filterEdit);
+        m_filterEdit->clear();
+    }
+    applyFilter();
+    m_tree->clearSelection();
     emit userPlaylistIdsChanged({});
     emit userPlaylistsChanged({});
+}
+
+void Library::setFavTrackCount(int count)
+{
+    m_favTrackCount = count;
+    updateCount(m_favTracksNode, count);
+}
+
+void Library::setFavAlbumCount(int count)
+{
+    m_favAlbumCount = count;
+    updateCount(m_favAlbumsNode, count);
+}
+
+void Library::setFavArtistCount(int count)
+{
+    m_favArtistCount = count;
+    updateCount(m_favArtistsNode, count);
+}
+
+void Library::updateCount(QTreeWidgetItem *item, int count)
+{
+    if (!item)
+        return;
+    item->setText(1, count >= 0 ? QString::number(count) : QString());
+}
+
+void Library::updatePlaylistCount()
+{
+    updateCount(m_playlistsNode, m_playlistItems.size());
+}
+
+void Library::setActiveItem(ActiveItem item, qint64 playlistId)
+{
+    m_activeItem = item;
+    m_activePlaylistId = playlistId;
+    updateActiveSelection();
+}
+
+void Library::updateActiveSelection()
+{
+    if (!m_tree)
+        return;
+    QTreeWidgetItem *target = nullptr;
+    switch (m_activeItem) {
+    case ActiveItem::FavTracks:       target = m_favTracksNode; break;
+    case ActiveItem::FavAlbums:       target = m_favAlbumsNode; break;
+    case ActiveItem::FavArtists:      target = m_favArtistsNode; break;
+    case ActiveItem::BrowseGenres:    target = m_genresNode; break;
+    case ActiveItem::BrowseAwards:    target = m_awardsNode; break;
+    case ActiveItem::BrowsePlaylists: target = m_browsePlaylistsNode; break;
+    case ActiveItem::Playlist:
+        target = m_playlistItems.value(m_activePlaylistId, nullptr);
+        break;
+    case ActiveItem::None:
+    default:
+        break;
+    }
+
+    if (!target || target->isHidden()) {
+        m_tree->clearSelection();
+        return;
+    }
+    m_tree->setCurrentItem(target, 0,
+        QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    m_tree->scrollToItem(target);
 }
 
 void Library::onUserPlaylistsLoaded(const QJsonObject &result)
 {
     while (m_playlistsNode->childCount() > 0)
         delete m_playlistsNode->takeChild(0);
+    m_playlistItems.clear();
+
+    struct Row {
+        qint64 id = 0;
+        QString name;
+        bool isOwner = false;
+    };
 
     QSet<qint64> allPlaylistIds;
-    QVector<QPair<qint64, QString>> editablePlaylists;
+    QVector<Row> rows;
     const qint64 myUserId = AppSettings::instance().userId();
     const QJsonArray items = result["items"].toArray();
     for (const auto &v : items) {
-        const QJsonObject pl    = v.toObject();
-        const QString     name  = pl["name"].toString();
-        const qint64      id    = static_cast<qint64>(pl["id"].toDouble());
-        const qint64      ownId = static_cast<qint64>(pl["owner"].toObject()["id"].toDouble());
-        const bool        isOwner = (myUserId > 0 && ownId == myUserId);
-
+        const QJsonObject pl = v.toObject();
+        const qint64 id = static_cast<qint64>(pl["id"].toDouble());
+        const qint64 ownId = static_cast<qint64>(pl["owner"].toObject()["id"].toDouble());
+        Row row;
+        row.id = id;
+        row.name = pl["name"].toString();
+        row.isOwner = (myUserId > 0 && ownId == myUserId);
         if (id > 0)
             allPlaylistIds.insert(id);
-
-        auto *item = new QTreeWidgetItem(m_playlistsNode, QStringList{name});
-        item->setData(0, TypeRole,    NodePlaylist);
-        item->setData(0, IdRole,      id);
-        item->setData(0, NameRole,    name);
-        item->setData(0, IsOwnerRole, isOwner);
-
-        // Only include playlists we can edit in the "Add to playlist" submenu
-        if (isOwner)
-            editablePlaylists.append({id, name});
+        rows.append(row);
     }
+
+    std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
+        const int cmp = QString::compare(a.name, b.name, Qt::CaseInsensitive);
+        return cmp != 0 ? cmp < 0 : a.id < b.id;
+    });
+
+    QVector<QPair<qint64, QString>> editablePlaylists;
+    for (const Row &row : rows) {
+        auto *item = new QTreeWidgetItem(m_playlistsNode, QStringList{row.name});
+        item->setData(0, TypeRole, NodePlaylist);
+        item->setData(0, IdRole, row.id);
+        item->setData(0, NameRole, row.name);
+        item->setData(0, IsOwnerRole, row.isOwner);
+        item->setIcon(0, Icon::playlist());
+        item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
+        item->setForeground(1, QColor("#9a9a9a"));
+        if (row.id > 0)
+            m_playlistItems.insert(row.id, item);
+        if (row.isOwner)
+            editablePlaylists.append({row.id, row.name});
+    }
+
+    updatePlaylistCount();
+    applyFilter();
+    updateActiveSelection();
 
     emit userPlaylistIdsChanged(allPlaylistIds);
     emit userPlaylistsChanged(editablePlaylists);
@@ -137,18 +352,14 @@ void Library::onUserPlaylistsLoaded(const QJsonObject &result)
 
 void Library::onContextMenuRequested(const QPoint &pos)
 {
-    QTreeWidgetItem *item = itemAt(pos);
-    if (!item) return;
-
-    const bool isHeader = (item == m_playlistsNode);
-    const bool isPlaylistItem = (!isHeader && item->parent() == m_playlistsNode &&
-                                  item->data(0, TypeRole).toInt() == NodePlaylist);
-
-    if (!isHeader && !isPlaylistItem) return;
+    QTreeWidgetItem *item = m_tree->itemAt(pos);
+    const bool isPlaylistItem = item
+        && item->parent() == m_playlistsNode
+        && item->data(0, TypeRole).toInt() == NodePlaylist;
 
     QMenu menu(this);
 
-    auto *newPl = menu.addAction(tr("New Playlist…"));
+    auto *newPl = menu.addAction(Icon::get(QStringLiteral("list-add")), tr("New Playlist…"));
     connect(newPl, &QAction::triggered, this, [this] {
         bool ok = false;
         const QString name = QInputDialog::getText(
@@ -159,18 +370,46 @@ void Library::onContextMenuRequested(const QPoint &pos)
     });
 
     if (isPlaylistItem) {
-        const qint64  plId      = item->data(0, IdRole).toLongLong();
-        const QString plName    = item->data(0, NameRole).toString();
-        const bool    isOwner   = item->data(0, IsOwnerRole).toBool();
+        const qint64  plId    = item->data(0, IdRole).toLongLong();
+        const QString plName  = item->data(0, NameRole).toString();
+        const bool    isOwner = item->data(0, IsOwnerRole).toBool();
 
         menu.addSeparator();
-        auto *downloadPl = menu.addAction(tr("Download \"%1\"").arg(plName));
+        auto *downloadPl = menu.addAction(
+            Icon::get(QStringLiteral("download")),
+            tr("Download \"%1\"").arg(menuLabel(plName)));
         connect(downloadPl, &QAction::triggered, this, [this, plId, plName] {
             emit playlistDownloadRequested(plId, plName);
         });
 
+        auto *duplicatePl = menu.addAction(
+            Icon::get(QStringLiteral("edit-copy")), tr("Duplicate…"));
+        connect(duplicatePl, &QAction::triggered, this, [this, plId, plName] {
+            bool ok = false;
+            const QString suggested = tr("%1 (copy)").arg(plName);
+            const QString name = QInputDialog::getText(
+                this, tr("Duplicate Playlist"), tr("New playlist name:"),
+                QLineEdit::Normal, suggested, &ok);
+            if (ok && !name.trimmed().isEmpty())
+                emit playlistDuplicateRequested(plId, name.trimmed());
+        });
+
         if (isOwner) {
-            auto *delPl = menu.addAction(tr("Delete \"%1\"…").arg(plName));
+            auto *renamePl = menu.addAction(
+                Icon::get(QStringLiteral("document-edit")), tr("Rename…"));
+            connect(renamePl, &QAction::triggered, this, [this, plId, plName] {
+                bool ok = false;
+                const QString name = QInputDialog::getText(
+                    this, tr("Rename Playlist"), tr("Playlist name:"),
+                    QLineEdit::Normal, plName, &ok);
+                const QString trimmed = name.trimmed();
+                if (ok && !trimmed.isEmpty() && trimmed != plName)
+                    emit playlistRenameRequested(plId, trimmed);
+            });
+
+            auto *delPl = menu.addAction(
+                Icon::get(QStringLiteral("list-remove")),
+                tr("Delete \"%1\"…").arg(menuLabel(plName)));
             connect(delPl, &QAction::triggered, this, [this, plId, plName] {
                 const auto answer = QMessageBox::question(
                     this,
@@ -184,34 +423,120 @@ void Library::onContextMenuRequested(const QPoint &pos)
         }
     }
 
-    menu.exec(viewport()->mapToGlobal(pos));
+    menu.exec(m_tree->viewport()->mapToGlobal(pos));
 }
 
-void Library::onItemClicked(QTreeWidgetItem *item, int)
+void Library::onItemActivated(QTreeWidgetItem *item, int)
 {
-    if (!item) return;
+    activateItem(item);
+}
+
+void Library::activateItem(QTreeWidgetItem *item)
+{
+    if (!item)
+        return;
     const int type = item->data(0, TypeRole).toInt();
 
+    QString key;
     switch (type) {
-    case NodeFavTracks:  emit favTracksRequested();  break;
-    case NodeFavAlbums:  emit favAlbumsRequested();  break;
-    case NodeFavArtists: emit favArtistsRequested(); break;
-    case NodeBrowseGenres: emit browseGenresRequested(); break;
-    case NodeBrowsePlaylists: emit browsePlaylistsRequested(); break;
+    case NodeFavTracks:       key = QStringLiteral("fav-tracks"); break;
+    case NodeFavAlbums:       key = QStringLiteral("fav-albums"); break;
+    case NodeFavArtists:      key = QStringLiteral("fav-artists"); break;
+    case NodeBrowseGenres:    key = QStringLiteral("genres"); break;
+    case NodeBrowseAwards:    key = QStringLiteral("awards"); break;
+    case NodeBrowsePlaylists: key = QStringLiteral("browse-playlists"); break;
+    case NodePlaylist:
+        key = QStringLiteral("playlist:%1").arg(item->data(0, IdRole).toLongLong());
+        break;
+    default:
+        return;
+    }
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (key == m_lastActivatedKey && now - m_lastActivatedMs < 350)
+        return;
+    m_lastActivatedKey = key;
+    m_lastActivatedMs = now;
+
+    switch (type) {
+    case NodeFavTracks:
+        setActiveItem(ActiveItem::FavTracks);
+        emit favTracksRequested();
+        break;
+    case NodeFavAlbums:
+        setActiveItem(ActiveItem::FavAlbums);
+        emit favAlbumsRequested();
+        break;
+    case NodeFavArtists:
+        setActiveItem(ActiveItem::FavArtists);
+        emit favArtistsRequested();
+        break;
+    case NodeBrowseGenres:
+        setActiveItem(ActiveItem::BrowseGenres);
+        emit browseGenresRequested();
+        break;
+    case NodeBrowseAwards:
+        setActiveItem(ActiveItem::BrowseAwards);
+        emit browseAwardsRequested();
+        break;
+    case NodeBrowsePlaylists:
+        setActiveItem(ActiveItem::BrowsePlaylists);
+        emit browsePlaylistsRequested();
+        break;
     case NodePlaylist: {
-        const qint64  id   = item->data(0, IdRole).toLongLong();
+        const qint64 id = item->data(0, IdRole).toLongLong();
         const QString name = item->data(0, NameRole).toString();
         m_openPlaylistId = id;
+        setActiveItem(ActiveItem::Playlist, id);
         emit playlistRequested(id, name);
         break;
     }
-    default: break;
+    default:
+        break;
     }
 }
 
-void Library::onItemDoubleClicked(QTreeWidgetItem *item, int column)
+void Library::onFilterChanged(const QString &)
 {
-    onItemClicked(item, column);
+    applyFilter();
+}
+
+void Library::restoreExpansionStates()
+{
+    m_myLibNode->setExpanded(m_myLibExpanded);
+    m_playlistsNode->setExpanded(m_playlistsExpanded);
+    m_browseNode->setExpanded(m_browseExpanded);
+}
+
+void Library::applyFilter()
+{
+    if (!m_filterEdit || !m_tree)
+        return;
+    const QString needle = m_filterEdit->text().trimmed();
+
+    auto filterGroup = [&needle](QTreeWidgetItem *group) {
+        bool anyVisible = false;
+        for (int i = 0; i < group->childCount(); ++i) {
+            QTreeWidgetItem *child = group->child(i);
+            const QString label = child->data(0, NameRole).toString();
+            const bool match = needle.isEmpty()
+                || label.contains(needle, Qt::CaseInsensitive);
+            child->setHidden(!match);
+            if (match)
+                anyVisible = true;
+        }
+        group->setHidden(!needle.isEmpty() && !anyVisible);
+        if (!needle.isEmpty() && anyVisible)
+            group->setExpanded(true);
+    };
+
+    filterGroup(m_myLibNode);
+    filterGroup(m_playlistsNode);
+    filterGroup(m_browseNode);
+
+    if (needle.isEmpty())
+        restoreExpansionStates();
+    updateActiveSelection();
 }
 
 } // namespace List

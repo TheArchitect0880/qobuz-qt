@@ -1,4 +1,5 @@
 #include "view.hpp"
+#include "../../util/album.hpp"
 #include "../../util/colors.hpp"
 #include "../../util/trackinfo.hpp"
 
@@ -9,6 +10,7 @@
 #include <QFont>
 #include <QJsonArray>
 #include <QMenu>
+#include <QDateTime>
 #include <QLabel>
 
 static constexpr int IdRole   = Qt::UserRole + 1;
@@ -89,10 +91,10 @@ SearchTab::SearchTab(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     connect(m_backend, &QobuzBackend::mostPopularResult, this, &SearchTab::onMostPopularResult);
     connect(m_backend, &QobuzBackend::searchFailed, this, &SearchTab::onSearchFailed);
 
-    connect(m_topResults,   &QTreeWidget::itemDoubleClicked, this, &SearchTab::onItemDoubleClicked);
-    connect(m_trackResults,  &QTreeWidget::itemDoubleClicked, this, &SearchTab::onItemDoubleClicked);
-    connect(m_albumResults,  &QTreeWidget::itemDoubleClicked, this, &SearchTab::onItemDoubleClicked);
-    connect(m_artistResults, &QTreeWidget::itemDoubleClicked, this, &SearchTab::onItemDoubleClicked);
+    for (QTreeWidget *tree : {m_topResults, m_trackResults, m_albumResults, m_artistResults}) {
+        connect(tree, &QTreeWidget::itemDoubleClicked, this, &SearchTab::onItemDoubleClicked);
+        connect(tree, &QTreeWidget::itemActivated, this, &SearchTab::onItemDoubleClicked);
+    }
 
     // Context menus
     connect(m_topResults, &QTreeWidget::customContextMenuRequested,
@@ -220,8 +222,8 @@ void SearchTab::onMostPopularResult(const QJsonObject &result)
             item->setData(0, TypeRole, QStringLiteral("track"));
             item->setData(0, IdRole, static_cast<qint64>(content["id"].toDouble()));
         } else if (type == QStringLiteral("albums")) {
-            const QString title = content["title"].toString();
-            const QString artist = content["artist"].toObject()["name"].toString();
+            const QString title = AlbumInfo::displayTitle(content);
+            const QString artist = AlbumInfo::artistName(content);
             const bool hiRes = content["hires_streamable"].toBool()
                 || content["rights"].toObject()["hires_streamable"].toBool();
             item->setText(0, hiRes ? QStringLiteral("H") : QStringLiteral("A"));
@@ -278,11 +280,12 @@ void SearchTab::onSearchResult(const QJsonObject &result)
         const QJsonArray albums = result["albums"].toObject()["items"].toArray();
         for (const auto &v : albums) {
             const QJsonObject a  = v.toObject();
-            const QString artist = a["artist"].toObject()["name"].toString();
-            const bool hiRes     = a["hires_streamable"].toBool();
+            const QString artist = AlbumInfo::artistName(a);
+            const bool hiRes     = AlbumInfo::isHiRes(a);
+            const QString title  = AlbumInfo::displayTitle(a);
 
             auto *item = new QTreeWidgetItem(m_albumResults,
-                QStringList{QString(), a["title"].toString(), artist});
+                QStringList{QString(), title, artist});
             if (hiRes) {
                 item->setText(0, QStringLiteral("H"));
                 item->setForeground(0, Colors::QobuzOrange);
@@ -312,6 +315,14 @@ void SearchTab::onItemDoubleClicked(QTreeWidgetItem *item, int)
 {
     if (!item) return;
     const QString type = item->data(0, TypeRole).toString();
+    const QString key = type + QLatin1Char(':')
+        + QString::number(item->data(0, IdRole).toLongLong())
+        + QLatin1Char(':') + item->data(1, IdRole).toString();
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (key == m_lastActivatedKey && now - m_lastActivatedMs < 400)
+        return;
+    m_lastActivatedKey = key;
+    m_lastActivatedMs = now;
 
     if (type == QStringLiteral("track")) {
         const qint64 trackId = item->data(0, IdRole).toLongLong();
@@ -365,6 +376,7 @@ void SearchTab::showTrackContextMenu(QTreeWidget *tree, const QPoint &pos)
     auto *playNow  = menu.addAction(QIcon(":/res/icons/media-playback-start.svg"), tr("Play now"));
     auto *playNext = menu.addAction(QIcon(":/res/icons/media-skip-forward.svg"),   tr("Play next"));
     auto *addQueue = menu.addAction(QIcon(":/res/icons/media-playlist-append.svg"), tr("Add to queue"));
+    auto *download = menu.addAction(QIcon(":/res/icons/download.svg"), tr("Download track"));
     menu.addSeparator();
 
     const bool isFav = m_favTrackIds.contains(trackId);
@@ -381,7 +393,8 @@ void SearchTab::showTrackContextMenu(QTreeWidget *tree, const QPoint &pos)
     const qint64 artistId = static_cast<qint64>(
         trackJson["performer"].toObject()["id"].toDouble());
     const QString artistName = trackJson["performer"].toObject()["name"].toString();
-    const QString albumTitle = trackJson["album"].toObject()["title"].toString();
+    const QString albumTitle = AlbumInfo::displayTitle(
+        trackJson["album"].toObject());
 
     if (!albumId.isEmpty() || artistId > 0)
         menu.addSeparator();
@@ -439,6 +452,9 @@ void SearchTab::showTrackContextMenu(QTreeWidget *tree, const QPoint &pos)
     connect(addQueue, &QAction::triggered, this, [this, trackJson] {
         m_queue->addToQueue(trackJson);
     });
+    connect(download, &QAction::triggered, this, [this, trackId] {
+        emit downloadTrackRequested(trackId);
+    });
     connect(info, &QAction::triggered, this, [this, trackJson] {
         showTrackInfo(trackJson);
     });
@@ -454,40 +470,58 @@ void SearchTab::showAlbumContextMenu(QTreeWidget *tree, const QPoint &pos)
     const QString albumId = item->data(1, IdRole).toString();
     const QJsonObject albumJson = item->data(0, JsonRole).toJsonObject();
     if (albumId.isEmpty()) return;
+    const bool isFav = m_favAlbumIds.contains(albumId);
 
     QMenu menu(this);
+    auto *openAlbum = menu.addAction(
+        QIcon(QStringLiteral(":/res/icons/view-media-album-cover.svg")),
+        tr("Open album: %1").arg(QString(AlbumInfo::displayTitle(albumJson))
+            .replace(QLatin1Char('&'), QStringLiteral("&&"))));
+    connect(openAlbum, &QAction::triggered, this, [this, albumId] {
+        emit albumSelected(albumId);
+    });
 
-    auto *openAlbum   = menu.addAction(QIcon(":/res/icons/view-media-album-cover.svg"), tr("Open album"));
-    menu.addSeparator();
-    auto *playNextAct = menu.addAction(QIcon(":/res/icons/media-skip-forward.svg"),   tr("Play album next"));
-    auto *addQueueAct = menu.addAction(QIcon(":/res/icons/media-playlist-append.svg"), tr("Add album to queue"));
-    menu.addSeparator();
-    auto *addFav      = menu.addAction(QIcon(":/res/icons/starred-symbolic.svg"), tr("Add to favorites"));
-
-    const qint64 artistId = static_cast<qint64>(
-        albumJson["artist"].toObject()["id"].toDouble());
-    const QString artistName = albumJson["artist"].toObject()["name"].toString();
+    const qint64 artistId = AlbumInfo::artistId(albumJson);
     if (artistId > 0) {
-        menu.addSeparator();
+        const QString artistName = AlbumInfo::artistName(albumJson);
         auto *openArtist = menu.addAction(
-            QIcon(":/res/icons/view-media-artist.svg"),
-            tr("Open artist: %1").arg(QString(artistName).replace(QLatin1Char('&'), QStringLiteral("&&"))));
+            QIcon(QStringLiteral(":/res/icons/view-media-artist.svg")),
+            tr("Open artist: %1").arg(QString(artistName).replace(
+                QLatin1Char('&'), QStringLiteral("&&"))));
         connect(openArtist, &QAction::triggered, this, [this, artistId] {
             emit artistSelected(artistId);
         });
     }
 
-    connect(openAlbum, &QAction::triggered, this, [this, albumId] {
-        emit albumSelected(albumId);
-    });
+    menu.addSeparator();
+    auto *playNextAct = menu.addAction(
+        QIcon(QStringLiteral(":/res/icons/media-skip-forward.svg")), tr("Play album next"));
+    auto *addQueueAct = menu.addAction(
+        QIcon(QStringLiteral(":/res/icons/media-playlist-append.svg")), tr("Add album to queue"));
     connect(playNextAct, &QAction::triggered, this, [this, albumId] {
         m_albumQueueHelper->request(albumId, AlbumQueueHelper::PlayNext);
     });
     connect(addQueueAct, &QAction::triggered, this, [this, albumId] {
         m_albumQueueHelper->request(albumId, AlbumQueueHelper::AddToQueue);
     });
-    connect(addFav, &QAction::triggered, this, [this, albumId] {
-        emit favAlbumRequested(albumId);
+
+    menu.addSeparator();
+    auto *favAct = menu.addAction(
+        QIcon(isFav ? QStringLiteral(":/res/icons/non-starred-symbolic.svg")
+                    : QStringLiteral(":/res/icons/starred-symbolic.svg")),
+        isFav ? tr("Remove from favorites") : tr("Add to favorites"));
+    connect(favAct, &QAction::triggered, this, [this, albumId, isFav] {
+        if (isFav)
+            emit unfavAlbumRequested(albumId);
+        else
+            emit favAlbumRequested(albumId);
+    });
+
+    menu.addSeparator();
+    auto *downloadAct = menu.addAction(
+        QIcon(QStringLiteral(":/res/icons/download.svg")), tr("Download album"));
+    connect(downloadAct, &QAction::triggered, this, [this, albumId] {
+        emit downloadAlbumRequested(albumId);
     });
 
     menu.exec(tree->viewport()->mapToGlobal(pos));
@@ -549,6 +583,9 @@ View::View(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     connect(m_search, &SearchTab::addToPlaylistRequested,  this, &View::addToPlaylistRequested);
     connect(m_search, &SearchTab::favTrackRequested,       this, &View::favTrackRequested);
     connect(m_search, &SearchTab::favAlbumRequested,       this, &View::favAlbumRequested);
+    connect(m_search, &SearchTab::unfavAlbumRequested,     this, &View::unfavAlbumRequested);
+    connect(m_search, &SearchTab::downloadTrackRequested,  this, &View::downloadTrackRequested);
+    connect(m_search, &SearchTab::downloadAlbumRequested,  this, &View::downloadAlbumRequested);
 }
 
 } // namespace SidePanel

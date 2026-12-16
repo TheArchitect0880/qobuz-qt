@@ -756,6 +756,46 @@ impl QobuzClient {
         Ok(serde_json::from_value(body)?)
     }
 
+    pub async fn get_track_lyrics(&self, track_id: i64) -> Result<Option<String>> {
+        let ts = Self::ts();
+        let mut sign_params = vec![("track_id", track_id.to_string())];
+        let sig = self.request_sig("track/lyricsUrl", &mut sign_params, ts);
+
+        let resp = self
+            .get_request("track/lyricsUrl")
+            .query(&[
+                ("track_id", track_id.to_string()),
+                ("request_ts", ts.to_string()),
+                ("request_sig", sig),
+            ])
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let doc_url = body
+            .get("lyrics_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if doc_url.is_empty() {
+            return Ok(None);
+        }
+
+        let doc_resp = self
+            .http
+            .get(doc_url)
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .send()
+            .await?;
+        if !doc_resp.status().is_success() {
+            return Ok(None);
+        }
+        let doc: Value = doc_resp.json().await.unwrap_or(Value::Null);
+        Ok(parse_qobuz_lyrics(&doc))
+    }
+
     pub async fn get_track_url(
         &self,
         track_id: i64,
@@ -1051,6 +1091,37 @@ impl QobuzClient {
         Self::check_response(resp).await
     }
 
+    pub async fn get_awards(&self, limit: u32, offset: u32) -> Result<Value> {
+        let resp = self
+            .get_request("award/explore")
+            .query(&[
+                ("limit", limit.to_string()),
+                ("offset", offset.to_string()),
+            ])
+            .send()
+            .await?;
+        Self::check_response(resp).await
+    }
+
+    pub async fn get_award_albums(
+        &self,
+        award_id: &str,
+        genre_ids: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Value> {
+        let mut query = vec![
+            ("award_id", award_id.to_string()),
+            ("limit", limit.to_string()),
+            ("offset", offset.to_string()),
+        ];
+        if !genre_ids.is_empty() {
+            query.push(("genre_ids", genre_ids.to_string()));
+        }
+        let resp = self.get_request("award/getAlbums").query(&query).send().await?;
+        Self::check_response(resp).await
+    }
+
     // --- Search ---
 
     pub async fn search(&self, query: &str, offset: u32, limit: u32) -> Result<SearchCatalogDto> {
@@ -1272,7 +1343,7 @@ impl QobuzClient {
     }
 
     /// Fetch all favorite IDs (tracks, albums, artists) in one call.
-    async fn get_fav_ids(&self) -> Result<FavIdsDto> {
+    pub async fn get_favorite_ids(&self) -> Result<FavIdsDto> {
         let resp = self
             .get_request("favorite/getUserFavoriteIds")
             .send()
@@ -1303,26 +1374,50 @@ impl QobuzClient {
         Ok(all)
     }
 
+    /// Return one favorite-tracks page together with the complete favorite ID
+    /// list, so callers do not need to fetch the ID endpoint a second time.
     pub async fn get_fav_tracks(
         &self,
         offset: u32,
         limit: u32,
-    ) -> Result<SearchResultItems<TrackDto>> {
-        let ids = self.get_fav_ids().await?;
+    ) -> Result<(SearchResultItems<TrackDto>, Vec<i64>)> {
+        let ids = self.get_favorite_ids().await?;
         let all_ids = ids.tracks.unwrap_or_default();
         let total = all_ids.len() as i32;
         let page: Vec<i64> = all_ids
-            .into_iter()
+            .iter()
             .skip(offset as usize)
             .take(limit as usize)
+            .copied()
             .collect();
         let items = self.get_tracks_by_ids(&page).await?;
-        Ok(SearchResultItems {
-            items: Some(items),
-            total: Some(total),
-            offset: Some(offset as i32),
-            limit: Some(limit as i32),
-        })
+        Ok((
+            SearchResultItems {
+                items: Some(items),
+                total: Some(total),
+                offset: Some(offset as i32),
+                limit: Some(limit as i32),
+            },
+            all_ids,
+        ))
+    }
+
+    async fn get_favorites(&self, fav_type: &str, limit: u32, offset: u32) -> Result<Value> {
+        let ts = Self::ts();
+        let mut sign_params: Vec<(&str, String)> = Vec::new();
+        let sig = self.request_sig("favorite/getUserFavorites", &mut sign_params, ts);
+        let resp = self
+            .get_request("favorite/getUserFavorites")
+            .query(&[
+                ("type", fav_type.to_string()),
+                ("limit", limit.to_string()),
+                ("offset", offset.to_string()),
+                ("request_ts", ts.to_string()),
+                ("request_sig", sig),
+            ])
+            .send()
+            .await?;
+        Self::check_response(resp).await
     }
 
     pub async fn get_fav_albums(
@@ -1330,28 +1425,10 @@ impl QobuzClient {
         offset: u32,
         limit: u32,
     ) -> Result<SearchResultItems<AlbumDto>> {
-        let ids = self.get_fav_ids().await?;
-        let all_ids = ids.albums.unwrap_or_default();
-        let total = all_ids.len() as i32;
-        let page: Vec<&str> = all_ids
-            .iter()
-            .skip(offset as usize)
-            .take(limit as usize)
-            .map(|s| s.as_str())
-            .collect();
-        let mut items = Vec::with_capacity(page.len());
-        for album_id in page {
-            match self.get_album(album_id).await {
-                Ok(a) => items.push(a),
-                Err(e) => eprintln!("[fav] failed to fetch album {}: {}", album_id, e),
-            }
-        }
-        Ok(SearchResultItems {
-            items: Some(items),
-            total: Some(total),
-            offset: Some(offset as i32),
-            limit: Some(limit as i32),
-        })
+        // The favorites endpoint already returns complete album summaries,
+        // avoiding hundreds of serial /album/get calls for large libraries.
+        let body = self.get_favorites("albums", limit, offset).await?;
+        Ok(parse_favorite_albums_page(&body, offset, limit))
     }
 
     pub async fn get_fav_artists(
@@ -1359,63 +1436,8 @@ impl QobuzClient {
         offset: u32,
         limit: u32,
     ) -> Result<SearchResultItems<FavArtistDto>> {
-        let ids = self.get_fav_ids().await?;
-        let all_ids = ids.artists.unwrap_or_default();
-        let total = all_ids.len() as i32;
-        let page: Vec<i64> = all_ids
-            .into_iter()
-            .skip(offset as usize)
-            .take(limit as usize)
-            .collect();
-        let mut items = Vec::with_capacity(page.len());
-        for artist_id in page {
-            match self.get_artist_page(artist_id).await {
-                Ok(v) => {
-                    let id = v.get("id").and_then(|i| i.as_i64());
-                    let name = v
-                        .get("name")
-                        .and_then(|n| n.get("display"))
-                        .and_then(|d| d.as_str())
-                        .map(|s| s.to_string());
-
-                    let mut image_dto = None;
-                    if let Some(imgs) = v.get("images") {
-                        if let Some(portrait) = imgs.get("portrait") {
-                            if let (Some(hash), Some(format)) = (
-                                portrait.get("hash").and_then(|h| h.as_str()),
-                                portrait.get("format").and_then(|f| f.as_str()),
-                            ) {
-                                image_dto = Some(ImageDto {
-                                    small: Some(format!("https://static.qobuz.com/images/artists/covers/small/{}.{}", hash, format)),
-                                    thumbnail: Some(format!("https://static.qobuz.com/images/artists/covers/small/{}.{}", hash, format)),
-                                    large: Some(format!("https://static.qobuz.com/images/artists/covers/large/{}.{}", hash, format)),
-                                    back: None,
-                                });
-                            }
-                        }
-                    }
-
-                    if id.is_some() && name.is_some() {
-                        items.push(FavArtistDto {
-                            id,
-                            name,
-                            albums_count: v
-                                .get("albums_count")
-                                .and_then(|c| c.as_i64())
-                                .map(|c| c as i32),
-                            image: image_dto,
-                        });
-                    }
-                }
-                Err(e) => eprintln!("[fav] failed to fetch artist {}: {}", artist_id, e),
-            }
-        }
-        Ok(SearchResultItems {
-            items: Some(items),
-            total: Some(total),
-            offset: Some(offset as i32),
-            limit: Some(limit as i32),
-        })
+        let body = self.get_favorites("artists", limit, offset).await?;
+        Ok(parse_favorite_artists_page(&body, offset, limit))
     }
 
     // --- Playlist management ---
@@ -1434,13 +1456,44 @@ impl QobuzClient {
         Ok(serde_json::from_value(body)?)
     }
 
+    pub async fn update_playlist(&self, playlist_id: i64, name: &str) -> Result<()> {
+        let resp = self
+            .post_request("playlist/update")
+            .form(&[
+                ("playlist_id", playlist_id.to_string()),
+                ("name", name.to_string()),
+            ])
+            .send()
+            .await?;
+        Self::check_response(resp).await?;
+        Ok(())
+    }
+
     pub async fn add_track_to_playlist(&self, playlist_id: i64, track_id: i64) -> Result<()> {
+        self.add_tracks_to_playlist(playlist_id, &[track_id], true)
+            .await
+    }
+
+    pub async fn add_tracks_to_playlist(
+        &self,
+        playlist_id: i64,
+        track_ids: &[i64],
+        no_duplicate: bool,
+    ) -> Result<()> {
+        if track_ids.is_empty() {
+            return Ok(());
+        }
+        let ids = track_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
         let resp = self
             .post_request("playlist/addTracks")
             .form(&[
                 ("playlist_id", playlist_id.to_string()),
-                ("track_ids", track_id.to_string()),
-                ("no_duplicate", "true".to_string()),
+                ("track_ids", ids),
+                ("no_duplicate", no_duplicate.to_string()),
             ])
             .send()
             .await?;
@@ -1553,6 +1606,164 @@ impl QobuzClient {
             .await?;
         Self::check_response(resp).await?;
         Ok(())
+    }
+}
+
+fn parse_qobuz_lyrics(doc: &Value) -> Option<String> {
+    let lines = doc
+        .get("original")
+        .and_then(|original| original.get("lines"))
+        .and_then(Value::as_array)?;
+    let kind = doc
+        .get("original")
+        .and_then(|original| original.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let synced = kind == "lsync" || kind == "wsync";
+
+    let mut plain_parts: Vec<String> = Vec::new();
+    let mut lrc_parts: Vec<String> = Vec::new();
+    for raw in lines {
+        let Some(line) = raw.as_object() else {
+            continue;
+        };
+        let text = line
+            .get("line")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let start = line
+            .get("start")
+            .and_then(|value| value.as_i64().or_else(|| value.as_f64().map(|v| v as i64)));
+        let timed = synced && start.is_some();
+
+        if text.is_empty() {
+            if timed {
+                let ms = start.unwrap_or(0);
+                lrc_parts.push(format!(
+                    "[{:02}:{:05.2}]",
+                    ms / 60000,
+                    (ms % 60000) as f64 / 1000.0
+                ));
+            } else if plain_parts
+                .last()
+                .is_some_and(|last| !last.is_empty())
+            {
+                plain_parts.push(String::new());
+            }
+            continue;
+        }
+        plain_parts.push(text.to_string());
+        if timed {
+            let ms = start.unwrap_or(0);
+            lrc_parts.push(format!(
+                "[{:02}:{:05.2}]{}",
+                ms / 60000,
+                (ms % 60000) as f64 / 1000.0,
+                text
+            ));
+        }
+    }
+    while plain_parts.last().is_some_and(|last| last.is_empty()) {
+        plain_parts.pop();
+    }
+
+    let plain = plain_parts.join("\n");
+    let lrc = lrc_parts.join("\n");
+    let text = if !lrc.is_empty() { lrc } else { plain };
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn parse_favorite_albums_page(
+    body: &Value,
+    offset: u32,
+    limit: u32,
+) -> SearchResultItems<AlbumDto> {
+    let branch = body.get("albums");
+    let raw_items = branch
+        .and_then(|b| b.get("items"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let items: Vec<AlbumDto> = raw_items
+        .into_iter()
+        .filter_map(|item| match serde_json::from_value(item) {
+            Ok(album) => Some(album),
+            Err(err) => {
+                eprintln!("[fav] skipping malformed favorite album: {err}");
+                None
+            }
+        })
+        .collect();
+    let total = branch
+        .and_then(|b| b.get("total"))
+        .and_then(Value::as_i64)
+        .map(|v| v as i32)
+        .unwrap_or(items.len() as i32);
+    SearchResultItems {
+        items: Some(items),
+        total: Some(total),
+        offset: Some(offset as i32),
+        limit: Some(limit as i32),
+    }
+}
+
+fn parse_favorite_artists_page(
+    body: &Value,
+    offset: u32,
+    limit: u32,
+) -> SearchResultItems<FavArtistDto> {
+    let branch = body.get("artists");
+    let raw_items = branch
+        .and_then(|b| b.get("items"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let items: Vec<FavArtistDto> = raw_items
+        .into_iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_i64)?;
+            let name_value = item.get("name")?;
+            let name = name_value
+                .as_str()
+                .or_else(|| name_value.get("display").and_then(Value::as_str))
+                .or_else(|| name_value.get("name").and_then(Value::as_str))?
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let albums_count = item
+                .get("albums_count")
+                .and_then(Value::as_i64)
+                .map(|v| v as i32);
+            let image = item
+                .get("image")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<ImageDto>(v).ok());
+            Some(FavArtistDto {
+                id: Some(id),
+                name: Some(name),
+                albums_count,
+                image,
+            })
+        })
+        .collect();
+    let total = branch
+        .and_then(|b| b.get("total"))
+        .and_then(Value::as_i64)
+        .map(|v| v as i32)
+        .unwrap_or(items.len() as i32);
+    SearchResultItems {
+        items: Some(items),
+        total: Some(total),
+        offset: Some(offset as i32),
+        limit: Some(limit as i32),
     }
 }
 
@@ -2130,5 +2341,107 @@ mod tests {
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], AuthEvent::Refreshed { .. }));
+    }
+}
+
+#[cfg(test)]
+mod lyrics_tests {
+    use super::*;
+
+    #[test]
+    fn parses_line_synced_lyrics_with_blank_markers() {
+        let doc = serde_json::json!({
+            "original": {
+                "type": "lsync",
+                "lines": [
+                    { "line": "First line", "start": 5780, "end": 8710 },
+                    { "line": "", "start": 9000, "end": 9100 },
+                    { "line": "Second line", "start": 65250, "end": 68000 }
+                ]
+            }
+        });
+        assert_eq!(
+            parse_qobuz_lyrics(&doc).as_deref(),
+            Some("[00:05.78]First line\n[00:09.00]\n[01:05.25]Second line")
+        );
+    }
+
+    #[test]
+    fn parses_plain_lyrics_and_keeps_verse_breaks() {
+        let doc = serde_json::json!({
+            "original": {
+                "type": "plain",
+                "lines": [
+                    { "line": "" },
+                    { "line": "Verse one" },
+                    { "line": "" },
+                    { "line": "Verse two" }
+                ]
+            }
+        });
+        assert_eq!(
+            parse_qobuz_lyrics(&doc).as_deref(),
+            Some("Verse one\n\nVerse two")
+        );
+    }
+
+    #[test]
+    fn missing_lyrics_yields_none() {
+        assert!(parse_qobuz_lyrics(&serde_json::json!({})).is_none());
+        assert!(parse_qobuz_lyrics(&serde_json::json!({
+            "original": { "type": "plain", "lines": [] }
+        }))
+        .is_none());
+    }
+}
+
+#[cfg(test)]
+mod favorites_tests {
+    use super::*;
+
+    #[test]
+    fn parses_favorite_albums_page_with_award_artist_shape() {
+        let body = serde_json::json!({
+            "albums": {
+                "total": 25,
+                "items": [{
+                    "id": "abc",
+                    "title": "Album",
+                    "version": "Deluxe",
+                    "artists": [
+                        { "id": 1, "name": "Main Artist", "roles": ["main-artist"] }
+                    ],
+                    "release_date_original": "2021-04-02"
+                }]
+            }
+        });
+        let page = parse_favorite_albums_page(&body, 10, 100);
+        assert_eq!(page.total, Some(25));
+        assert_eq!(page.offset, Some(10));
+        let items = page.items.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title.as_deref(), Some("Album"));
+        assert_eq!(items[0].id.as_deref(), Some("abc"));
+        assert!(items[0].artists.as_ref().is_some_and(|a| a.len() == 1));
+    }
+
+    #[test]
+    fn parses_favorite_artists_page_with_display_names() {
+        let body = serde_json::json!({
+            "artists": {
+                "total": 3,
+                "items": [
+                    { "id": 7, "name": { "display": "Display Artist" }, "albums_count": 4 },
+                    { "id": 8, "name": "Plain Artist" }
+                ]
+            }
+        });
+        let page = parse_favorite_artists_page(&body, 0, 100);
+        assert_eq!(page.total, Some(3));
+        let items = page.items.unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name.as_deref(), Some("Display Artist"));
+        assert_eq!(items[0].albums_count, Some(4));
+        assert_eq!(items[1].name.as_deref(), Some("Plain Artist"));
     }
 }

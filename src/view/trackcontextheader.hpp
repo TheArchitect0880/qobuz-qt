@@ -1,6 +1,9 @@
 #pragma once
 
 #include "../util/colors.hpp"
+#include "../util/album.hpp"
+#include "../util/artworkcache.hpp"
+#include "../util/style.hpp"
 
 #include <QWidget>
 #include <QHBoxLayout>
@@ -12,10 +15,8 @@
 #include <QStringList>
 #include <QJsonObject>
 #include <QJsonArray>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
-#include <QNetworkRequest>
-#include <QUrl>
+#include <QHash>
+#include <functional>
 
 /// Header strip shown above the track list when an album or playlist is open.
 /// Displays album art, title, subtitle, metadata, and Play/Shuffle buttons.
@@ -25,7 +26,8 @@ public:
     explicit TrackContextHeader(QWidget *parent = nullptr)
         : QWidget(parent)
     {
-        setFixedHeight(148);
+        setMinimumHeight(148);
+        setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
 
         auto *hlay = new QHBoxLayout(this);
         hlay->setContentsMargins(12, 8, 12, 8);
@@ -55,11 +57,7 @@ public:
 
         m_subtitle = new QPushButton(info);
         m_subtitle->setFlat(true);
-        m_subtitle->setStyleSheet(QStringLiteral(
-            "QPushButton { border: none; background: none; text-align: left; padding: 0; margin: 0; }"
-            "QPushButton:enabled:hover { color: #FFB232; }"
-            "QPushButton:!enabled { color: palette(text); }"
-        ));
+        m_subtitle->setStyleSheet(AppStyle::inlineLinkStyle());
         m_subtitle->setMinimumWidth(0);
         m_subtitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         QFont sf = m_subtitle->font();
@@ -75,50 +73,55 @@ public:
         m_meta->setPalette(mp);
         vlay->addWidget(m_meta);
 
+        m_awardsLabel = new QLabel(info);
+        m_awardsLabel->setTextFormat(Qt::RichText);
+        m_awardsLabel->setOpenExternalLinks(false);
+        m_awardsLabel->setTextInteractionFlags(
+            Qt::LinksAccessibleByMouse | Qt::LinksAccessibleByKeyboard);
+        m_awardsLabel->setFocusPolicy(Qt::StrongFocus);
+        m_awardsLabel->setMinimumWidth(0);
+        m_awardsLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        QPalette ap = m_awardsLabel->palette();
+        ap.setColor(QPalette::Link, Colors::QobuzOrange);
+        m_awardsLabel->setPalette(ap);
+        m_awardsLabel->setAccessibleName(tr("Album awards"));
+        m_awardsLabel->setStyleSheet(QStringLiteral(
+            "QLabel { color: #FFB232; padding: 1px 2px; border-radius: 3px; }"
+            "QLabel:focus { background: #262626; color: #FFD27A; }"));
+        m_awardsLabel->hide();
+        vlay->addWidget(m_awardsLabel);
+        QObject::connect(m_awardsLabel, &QLabel::linkActivated, this,
+                [this](const QString &link) {
+            const auto it = m_awardLinks.constFind(link);
+            if (it != m_awardLinks.constEnd() && m_awardCallback)
+                m_awardCallback(it.value());
+        });
+
         // Play / Shuffle buttons
         auto *btnRow = new QHBoxLayout;
         btnRow->setSpacing(8);
         btnRow->setContentsMargins(0, 4, 0, 0);
 
-        static const QString btnBase = QStringLiteral(
-            "QPushButton {"
-            "  padding: 5px 16px;"
-            "  border-radius: 4px;"
-            "  font-weight: bold;"
-            "}"
-            "QPushButton:hover { opacity: 0.85; }"
-        );
-
         m_playBtn = new QPushButton(tr("▶  Play"), info);
-        m_playBtn->setStyleSheet(btnBase +
-            QStringLiteral("QPushButton { background: #FFB232; color: #000; }"
-                           "QPushButton:pressed { background: #e09e28; }"));
+        m_playBtn->setStyleSheet(AppStyle::primaryButtonStyle());
         btnRow->addWidget(m_playBtn);
 
         m_shuffleBtn = new QPushButton(tr("⇄  Shuffle"), info);
-        m_shuffleBtn->setStyleSheet(btnBase +
-            QStringLiteral("QPushButton { background: #2a2a2a; color: #FFB232; border: 1px solid #FFB232; }"
-                           "QPushButton:pressed { background: #333; }"));
+        m_shuffleBtn->setStyleSheet(AppStyle::outlineButtonStyle());
         btnRow->addWidget(m_shuffleBtn);
 
         m_favBtn = new QPushButton(tr("♡  Favourite"), info);
-        m_favBtn->setStyleSheet(btnBase +
-            QStringLiteral("QPushButton { background: #2a2a2a; color: #ccc; border: 1px solid #555; }"
-                           "QPushButton:pressed { background: #333; }"));
+        m_favBtn->setStyleSheet(AppStyle::neutralButtonStyle());
         m_favBtn->hide();
         btnRow->addWidget(m_favBtn);
 
         m_followBtn = new QPushButton(tr("Follow"), info);
-        m_followBtn->setStyleSheet(btnBase +
-            QStringLiteral("QPushButton { background: #2a2a2a; color: #ddd; border: 1px solid #666; }"
-                           "QPushButton:pressed { background: #333; }"));
+        m_followBtn->setStyleSheet(AppStyle::neutralButtonStyle());
         m_followBtn->hide();
         btnRow->addWidget(m_followBtn);
 
         m_downloadBtn = new QPushButton(tr("Download"), info);
-        m_downloadBtn->setStyleSheet(btnBase +
-            QStringLiteral("QPushButton { background: #2a2a2a; color: #ddd; border: 1px solid #666; }"
-                           "QPushButton:pressed { background: #333; }"));
+        m_downloadBtn->setStyleSheet(AppStyle::neutralButtonStyle());
         m_downloadBtn->hide();
         btnRow->addWidget(m_downloadBtn);
 
@@ -128,20 +131,14 @@ public:
 
         hlay->addWidget(info, 1);
 
-        m_nam = new QNetworkAccessManager(this);
-        QObject::connect(m_nam, &QNetworkAccessManager::finished,
-                [this](QNetworkReply *reply) {
-            reply->deleteLater();
-            if (reply->url().toString() != m_currentArtUrl)
-                return;
-            if (reply->error() != QNetworkReply::NoError) {
-                m_art->setPixmap(QPixmap());
-                return;
-            }
-            QPixmap pix;
-            if (pix.loadFromData(reply->readAll()))
-                m_art->setPixmap(pix);
-            else
+        QObject::connect(&ArtworkCache::instance(), &ArtworkCache::loaded, this,
+                [this](const QString &url, const QPixmap &pixmap) {
+            if (url == m_currentArtUrl)
+                m_art->setPixmap(pixmap);
+        });
+        QObject::connect(&ArtworkCache::instance(), &ArtworkCache::failed, this,
+                [this](const QString &url) {
+            if (url == m_currentArtUrl)
                 m_art->setPixmap(QPixmap());
         });
     }
@@ -153,6 +150,10 @@ public:
     QPushButton *downloadButton() { return m_downloadBtn; }
 
     QPushButton *subtitleButton() { return m_subtitle; }
+    void setAwardCallback(std::function<void(const QJsonObject &)> callback)
+    {
+        m_awardCallback = std::move(callback);
+    }
     QString albumId() const      { return m_albumId; }
     bool albumFaved() const      { return m_albumFaved; }
     qint64 artistId() const      { return m_artistId; }
@@ -162,17 +163,17 @@ public:
 
     void setAlbum(const QJsonObject &album, bool isFaved)
     {
-        const QString base = album["title"].toString();
-        const QString ver  = album["version"].toString().trimmed();
-        m_title->setText(ver.isEmpty() ? base : base + QStringLiteral(" (") + ver + QLatin1Char(')'));
+        m_title->setText(AlbumInfo::displayTitle(album));
+        m_title->setToolTip(m_title->text());
         m_albumId = album["id"].toString();
         if (m_albumId.isEmpty() && album["id"].isDouble())
             m_albumId = QString::number(static_cast<qint64>(album["id"].toDouble()));
-        m_artistId = static_cast<qint64>(album["artist"].toObject()["id"].toDouble());
-        m_subtitle->setText(album["artist"].toObject()["name"].toString());
+        m_artistId = AlbumInfo::artistId(album);
+        m_subtitle->setText(AlbumInfo::artistName(album));
         m_subtitle->setEnabled(m_artistId > 0);
         m_subtitle->setCursor(m_artistId > 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
         m_meta->setText(buildAlbumMeta(album));
+        setAlbumAwards(album);
 
         setAlbumFaved(isFaved);
         m_favBtn->setEnabled(!m_albumId.isEmpty());
@@ -192,6 +193,7 @@ public:
     void setPlaylist(const QJsonObject &playlist, bool isFollowed, bool isOwned)
     {
         m_title->setText(playlist["name"].toString());
+        m_title->setToolTip(m_title->text());
         m_artistId = 0;
         m_playlistId = static_cast<qint64>(playlist["id"].toDouble());
         m_playlistFollowed = isFollowed;
@@ -202,6 +204,9 @@ public:
         m_subtitle->setEnabled(false);
         m_subtitle->setCursor(Qt::ArrowCursor);
         m_meta->setText(buildPlaylistMeta(playlist));
+        m_awardLinks.clear();
+        m_awardsLabel->clear();
+        m_awardsLabel->hide();
 
         m_albumId.clear();
         m_albumFaved = false;
@@ -237,6 +242,14 @@ public:
         show();
     }
 
+    void setPlaylistName(const QString &name)
+    {
+        if (m_playlistId > 0) {
+            m_title->setText(name);
+            m_title->setToolTip(name);
+        }
+    }
+
     void setPlaylistFollowed(bool followed)
     {
         m_playlistFollowed = followed;
@@ -249,20 +262,52 @@ public:
         m_albumFaved = faved;
         if (faved) {
             m_favBtn->setText(tr("♥  Favourited"));
-            m_favBtn->setStyleSheet(QStringLiteral(
-                "QPushButton { padding: 5px 16px; border-radius: 4px; font-weight: bold;"
-                "  background: #2a2a2a; color: #FFB232; border: 1px solid #FFB232; }"
-                "QPushButton:pressed { background: #333; }"));
+            m_favBtn->setStyleSheet(AppStyle::favoriteActiveButtonStyle());
         } else {
             m_favBtn->setText(tr("♡  Favourite"));
-            m_favBtn->setStyleSheet(QStringLiteral(
-                "QPushButton { padding: 5px 16px; border-radius: 4px; font-weight: bold;"
-                "  background: #2a2a2a; color: #ccc; border: 1px solid #555; }"
-                "QPushButton:pressed { background: #333; }"));
+            m_favBtn->setStyleSheet(AppStyle::neutralButtonStyle());
         }
     }
 
 private:
+    void setAlbumAwards(const QJsonObject &album)
+    {
+        m_awardLinks.clear();
+        m_awardsLabel->clear();
+        m_awardsLabel->hide();
+        const QJsonArray awards = AlbumInfo::awards(album);
+        if (awards.isEmpty())
+            return;
+
+        QStringList links;
+        int shown = 0;
+        for (int i = 0; i < awards.size() && shown < 3; ++i) {
+            const QJsonObject award = awards.at(i).toObject();
+            const QString display = AlbumInfo::awardDisplay(award);
+            if (display.isEmpty())
+                continue;
+            QString key = AlbumInfo::awardId(award);
+            if (key.isEmpty())
+                key = QStringLiteral("award-%1").arg(i);
+            if (m_awardLinks.contains(key))
+                key = QStringLiteral("%1-%2").arg(key).arg(i);
+            m_awardLinks.insert(key, award);
+            links << QStringLiteral("<a href=\"%1\">★ %2</a>")
+                         .arg(key.toHtmlEscaped(), display.toHtmlEscaped());
+            ++shown;
+        }
+        if (links.isEmpty())
+            return;
+        if (awards.size() > shown) {
+            links << QStringLiteral("<span style=\"color:#9a9a9a;\">+%1</span>")
+                         .arg(awards.size() - shown);
+        }
+        m_awardsLabel->setText(links.join(QStringLiteral("&nbsp;&nbsp; ")));
+        m_awardsLabel->setToolTip(awards.size() > shown
+            ? tr("%1 awards — use Tab to reach the links").arg(awards.size()) : QString());
+        m_awardsLabel->show();
+    }
+
     void fetchArt(const QJsonObject &img)
     {
         QString url = img["large"].toString();
@@ -280,8 +325,13 @@ private:
         if (url == m_currentArtUrl)
             return;
         m_currentArtUrl = url;
-        m_art->setPixmap(QPixmap());
-        m_nam->get(QNetworkRequest(QUrl(url)));
+        const QPixmap cached = ArtworkCache::instance().pixmap(url);
+        if (!cached.isNull()) {
+            m_art->setPixmap(cached);
+        } else {
+            m_art->setPixmap(QPixmap());
+            ArtworkCache::instance().request(url);
+        }
     }
 
     static QString formatDuration(int totalSecs)
@@ -296,7 +346,7 @@ private:
     static QString buildAlbumMeta(const QJsonObject &album)
     {
         QStringList parts;
-        const QString year = album["release_date_original"].toString().left(4);
+        const QString year = AlbumInfo::year(album);
         if (!year.isEmpty()) parts << year;
         const int tracks = album["tracks_count"].toInt();
         if (tracks > 0) parts << QStringLiteral("%1 tracks").arg(tracks);
@@ -327,12 +377,14 @@ private:
     QLabel                *m_title      = nullptr;
     QPushButton           *m_subtitle   = nullptr;
     QLabel                *m_meta       = nullptr;
+    QLabel                *m_awardsLabel = nullptr;
+    QHash<QString, QJsonObject> m_awardLinks;
+    std::function<void(const QJsonObject &)> m_awardCallback;
     QPushButton           *m_playBtn    = nullptr;
     QPushButton           *m_shuffleBtn = nullptr;
     QPushButton           *m_favBtn     = nullptr;
     QPushButton           *m_followBtn  = nullptr;
     QPushButton           *m_downloadBtn = nullptr;
-    QNetworkAccessManager *m_nam        = nullptr;
     QString                m_currentArtUrl;
     QString                m_albumId;
     bool                   m_albumFaved = false;

@@ -110,6 +110,9 @@ public:
     bool downloadEmbedArtwork() const { return m_settings.value("downloads/embed_artwork", true).toBool(); }
     void setDownloadEmbedArtwork(bool v) { m_settings.setValue("downloads/embed_artwork", v); }
 
+    bool downloadFetchLyrics() const { return m_settings.value("downloads/fetch_lyrics", true).toBool(); }
+    void setDownloadFetchLyrics(bool v) { m_settings.setValue("downloads/fetch_lyrics", v); }
+
     // --- Last.fm ---
     bool    lastFmEnabled()   const  { return m_settings.value("lastfm/enabled", false).toBool(); }
     void    setLastFmEnabled(bool v) { m_settings.setValue("lastfm/enabled", v); }
@@ -132,6 +135,41 @@ public:
 
     int libraryDockWidth() const { return m_settings.value("ui/library_dock_width", -1).toInt(); }
     void setLibraryDockWidth(int width) { m_settings.setValue("ui/library_dock_width", width); }
+
+    bool librarySectionExpanded(const QString &section, bool defaultValue = true) const
+    {
+        return m_settings.value(QStringLiteral("ui/library/%1_expanded").arg(section),
+                                defaultValue).toBool();
+    }
+    void setLibrarySectionExpanded(const QString &section, bool expanded)
+    {
+        m_settings.setValue(QStringLiteral("ui/library/%1_expanded").arg(section), expanded);
+    }
+
+    int favoriteAlbumsSort() const
+    {
+        return m_settings.value("ui/favorite_albums/sort", 0).toInt();
+    }
+    void setFavoriteAlbumsSort(int sort)
+    {
+        m_settings.setValue("ui/favorite_albums/sort", sort);
+    }
+    bool favoriteAlbumsSortDescending() const
+    {
+        return m_settings.value("ui/favorite_albums/descending", false).toBool();
+    }
+    void setFavoriteAlbumsSortDescending(bool descending)
+    {
+        m_settings.setValue("ui/favorite_albums/descending", descending);
+    }
+    bool favoriteAlbumsGridMode() const
+    {
+        return m_settings.value("ui/favorite_albums/grid", true).toBool();
+    }
+    void setFavoriteAlbumsGridMode(bool grid)
+    {
+        m_settings.setValue("ui/favorite_albums/grid", grid);
+    }
 
     QSize dockSize(const QString &name) const
     {

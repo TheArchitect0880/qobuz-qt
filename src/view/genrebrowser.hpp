@@ -31,6 +31,8 @@ public:
 
     void ensureGenresLoaded();
     void setBrowseMode(BrowseMode mode);
+    void cancelPendingDeepShuffle();
+    void setFavAlbumIds(const QSet<QString> &ids) { m_favAlbumIds = ids; }
     bool tryHandleDeepShuffleTracks(const QJsonArray &tracks, quint64 requestId);
 
 signals:
@@ -38,6 +40,11 @@ signals:
     void artistSelected(qint64 artistId);
     void playlistSelected(qint64 playlistId);
     void playTrackRequested(qint64 trackId);
+    void downloadAlbumRequested(const QString &albumId);
+    void albumFavoriteToggled(const QString &albumId, bool favorite);
+
+protected:
+    void hideEvent(QHideEvent *event) override;
 
 private slots:
     void onGenresLoaded(const QJsonObject &result);
@@ -57,6 +64,7 @@ private:
     QobuzBackend *m_backend = nullptr;
     PlayQueue *m_queue = nullptr;
     AlbumQueueHelper *m_albumQueueHelper = nullptr;
+    QLabel *m_pageTitle = nullptr;
     QLabel *m_browseLabel = nullptr;
     QLabel *m_genreLabel = nullptr;
     QLabel *m_typeLabel = nullptr;
@@ -78,6 +86,7 @@ private:
     bool m_genresLoaded = false;
     int m_lastGenreComboIndex = 0;
     QSet<qint64> m_multiGenreIds;
+    QSet<QString> m_favAlbumIds;
     bool m_waitingDeepShuffle = false;
     quint64 m_deepShuffleRequestId = 0;
     bool m_collectAlbumsForDeepShuffle = false;
@@ -93,6 +102,8 @@ private:
     QString m_lastPlaylistType;
     QString m_lastPlaylistTags;
     QString m_lastPlaylistQuery;
+    quint64 m_albumPageRequestId = 0;
+    quint64 m_playlistPageRequestId = 0;
 
     void refreshModeUi();
     void refreshGenreTypeChoices();

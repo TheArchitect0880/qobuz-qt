@@ -10,8 +10,6 @@
 #include <QPixmap>
 #include <QPainter>
 #include <QPaintEvent>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
 #include <QJsonObject>
 #include <QSet>
 
@@ -69,7 +67,6 @@ namespace Context
 
     private slots:
         void onTrackChanged(const QJsonObject &track);
-        void onArtReady(QNetworkReply *reply);
 
     private:
         void updateFavButton();
@@ -81,7 +78,6 @@ namespace Context
         QPushButton           *m_albumBtn      = nullptr;
         QLabel                *m_quality        = nullptr;
         QPushButton           *m_favBtn        = nullptr;
-        QNetworkAccessManager *m_nam           = nullptr;
         QString                m_currentArtUrl;
         QJsonObject            m_currentTrack;
         QSet<qint64>           m_favTrackIds;

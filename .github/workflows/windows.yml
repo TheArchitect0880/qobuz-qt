@@ -9,7 +9,7 @@ on:
 
 jobs:
   build-windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     
     steps:
     - name: Checkout repository
@@ -21,13 +21,17 @@ jobs:
         toolchain: stable
         target: x86_64-pc-windows-msvc
 
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@v2
+
     - name: Install Qt 6
       uses: jurplel/install-qt-action@v4
       with:
-        version: '6.5.3'
+        version: '6.8.3'
         host: 'windows'
         target: 'desktop'
-        arch: 'win64_msvc2019_64'
+        arch: 'win64_msvc2022_64'
+        cache: true
 
     - name: Configure CMake
       run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Release

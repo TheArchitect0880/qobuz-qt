@@ -78,6 +78,15 @@ pub const EV_PREFETCH_FAILED: c_int = 44;
 pub const EV_AUTH_EXPIRED: c_int = 45;
 pub const EV_AUTH_REFRESH_FAILED: c_int = 46;
 pub const EV_ARTIST_RELEASES_ERR: c_int = 47;
+pub const EV_PLAYLIST_UPDATED: c_int = 48;
+pub const EV_PLAYLIST_DUPLICATED: c_int = 49;
+pub const EV_AWARDS_OK: c_int = 50;
+pub const EV_AWARDS_ERR: c_int = 51;
+pub const EV_AWARD_ALBUMS_OK: c_int = 52;
+pub const EV_AWARD_ALBUMS_ERR: c_int = 53;
+pub const EV_FAV_TRACKS_ERR: c_int = 54;
+pub const EV_FAV_ALBUMS_ERR: c_int = 55;
+pub const EV_FAV_ARTISTS_ERR: c_int = 56;
 
 // ---------- Callback ----------
 
@@ -156,11 +165,76 @@ fn has_album_metadata(track: &api::models::TrackDto) -> bool {
             .is_some_and(|artist| !artist.trim().is_empty())
 }
 
+fn album_has_rich_metadata(album: &api::models::AlbumDto) -> bool {
+    album.title.as_deref().is_some_and(|title| !title.trim().is_empty())
+        && album
+            .artist
+            .as_ref()
+            .and_then(|artist| artist.name.as_deref())
+            .is_some_and(|artist| !artist.trim().is_empty())
+        && album
+            .label
+            .as_ref()
+            .and_then(|label| label.name.as_deref())
+            .is_some_and(|label| !label.trim().is_empty())
+        && album
+            .upc
+            .as_deref()
+            .is_some_and(|upc| !upc.trim().is_empty())
+        && album
+            .release_date_original
+            .as_deref()
+            .is_some_and(|date| !date.trim().is_empty())
+}
+
+fn has_rich_album_metadata(track: &api::models::TrackDto) -> bool {
+    track
+        .album
+        .as_ref()
+        .is_some_and(album_has_rich_metadata)
+}
+
+async fn enrich_track_album_metadata(
+    client: &Arc<Mutex<QobuzClient>>,
+    track: api::models::TrackDto,
+) -> api::models::TrackDto {
+    if has_rich_album_metadata(&track) {
+        return track;
+    }
+    let Some(album_id) = track
+        .album
+        .as_ref()
+        .and_then(|album| album.id.clone())
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return track;
+    };
+    match client.lock().await.get_album(&album_id).await {
+        Ok(album) => track_with_album_metadata(&track, &album),
+        Err(_) => track,
+    }
+}
+
+fn fallback_file_url(format: Format) -> api::models::TrackFileUrlDto {
+    api::models::TrackFileUrlDto {
+        track_id: None,
+        duration: None,
+        url: None,
+        url_template: None,
+        n_segments: None,
+        format_id: Some(format.id()),
+        mime_type: None,
+        sampling_rate: None,
+        bit_depth: None,
+        key: None,
+    }
+}
+
 async fn download_audio_with_backup<F>(
     client: Arc<Mutex<QobuzClient>>,
     track_id: i64,
     format: Format,
-    direct_url: &str,
+    direct_url: Option<&str>,
     output: &Path,
     cancel: &Arc<AtomicBool>,
     mut on_progress: F,
@@ -168,9 +242,16 @@ async fn download_audio_with_backup<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
-    match download_to_file(direct_url, output, Some(cancel), &mut on_progress).await {
+    let direct_result = match direct_url.map(str::trim).filter(|url| !url.is_empty()) {
+        Some(url) => download_to_file(url, output, Some(cancel), &mut on_progress).await,
+        None => Err(anyhow::anyhow!("direct download URL missing")),
+    };
+    match direct_result {
         Ok(()) => Ok(()),
         Err(direct_err) => {
+            if is_cancelled_error(&direct_err) {
+                return Err(direct_err);
+            }
             eprintln!(
                 "[download] direct download failed after retry for track {track_id}: {direct_err}; trying backup flow"
             );
@@ -324,7 +405,14 @@ async fn prepare_cover_art(
         return download_artwork(&url, target_folder).await.ok().flatten();
     }
 
-    let temp_path = std::env::temp_dir().join(temp_name);
+    static COVER_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let sequence = COVER_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_path = std::env::temp_dir().join(format!(
+        "qobuz-qt-{}-{}-{}",
+        std::process::id(),
+        sequence,
+        temp_name
+    ));
     if download_to_file(&url, &temp_path, None, |_, _| {}).await.is_ok() {
         Some(temp_path)
     } else {
@@ -917,6 +1005,251 @@ pub unsafe extern "C" fn qobuz_backend_get_albums_tracks(
 
 // ---------- Playlist ----------
 
+// ---------- Awards ----------
+
+fn value_to_string(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_search_items(body: &serde_json::Value) -> Vec<serde_json::Value> {
+    if let Some(items) = body.as_array() {
+        return items.clone();
+    }
+    for path in [
+        &["items"][..],
+        &["albums", "items"][..],
+        &["awards", "items"][..],
+        &["albums", "albums", "items"][..],
+    ] {
+        if let Some(items) = body.pointer(&format!("/{}", path.join("/"))).and_then(|v| v.as_array()) {
+            return items.clone();
+        }
+    }
+    for key in ["awards", "albums"] {
+        if let Some(items) = body.get(key).and_then(|v| v.as_array()) {
+            return items.clone();
+        }
+    }
+    Vec::new()
+}
+
+fn extract_has_more(body: &serde_json::Value, limit: u32, offset: u32, total: Option<i64>) -> bool {
+    for path in [
+        &["has_more"][..],
+        &["albums", "has_more"][..],
+        &["awards", "has_more"][..],
+    ] {
+        if let Some(value) = body.pointer(&format!("/{}", path.join("/"))).and_then(|v| v.as_bool()) {
+            return value;
+        }
+    }
+    if let Some(total) = total {
+        return (offset as i64) + (limit as i64) < total;
+    }
+    false
+}
+
+fn extract_total(body: &serde_json::Value) -> Option<i64> {
+    for path in [&["total"][..], &["albums", "total"][..], &["awards", "total"][..]] {
+        if let Some(total) = body.pointer(&format!("/{}", path.join("/"))).and_then(|v| v.as_i64()) {
+            return Some(total);
+        }
+    }
+    None
+}
+
+fn normalize_award(value: &serde_json::Value) -> serde_json::Value {
+    let obj = value.as_object();
+    let get = |key: &str| obj.and_then(|o| o.get(key));
+    let id = get("id")
+        .or_else(|| get("award_id"))
+        .and_then(value_to_string);
+    let name = get("name")
+        .or_else(|| get("title"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let slug = get("slug")
+        .or_else(|| get("award_slug"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let magazine = get("magazine");
+    let publication = get("publication");
+    let publication_id = magazine
+        .and_then(|m| m.get("id"))
+        .or_else(|| publication.and_then(|p| p.get("id")))
+        .or_else(|| get("publication_id"))
+        .and_then(value_to_string);
+    let publication_name = magazine
+        .and_then(|m| m.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            publication
+                .and_then(|p| p.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            get("publication_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .or_else(|| publication.and_then(|p| p.as_str()).map(str::to_string));
+    let publication_slug = magazine
+        .and_then(|m| m.get("slug"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            publication
+                .and_then(|p| p.get("slug"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            get("publication_slug")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        });
+    let description = get("description")
+        .or_else(|| get("catchline"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let mut out = serde_json::json!({
+        "id": id,
+        "name": name,
+        "slug": slug,
+        "publication_id": publication_id,
+        "publication_name": publication_name,
+        "publication_slug": publication_slug,
+        "description": description,
+    });
+    if let Some(image) = get("image").or_else(|| get("images")) {
+        out["image"] = image.clone();
+    }
+    if let Some(raw) = value.as_object() {
+        // Preserve a couple of fields used for display badges if present.
+        if let Some(logo) = raw.get("logo") {
+            out["logo"] = logo.clone();
+        }
+    }
+    out
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_get_awards(
+    ptr: *mut Backend,
+    limit: u32,
+    offset: u32,
+    request_id: u64,
+) {
+    let inner = &(*ptr).0;
+    let client = inner.client.clone();
+    let cb = inner.cb;
+    let ud = inner.ud;
+    spawn(inner, async move {
+        let result = client.lock().await.get_awards(limit, offset).await;
+        match result {
+            Ok(body) => {
+                let raw_items = extract_search_items(&body);
+                let items: Vec<serde_json::Value> =
+                    raw_items.iter().map(normalize_award).collect();
+                let total = extract_total(&body);
+                let has_more = extract_has_more(&body, limit, offset, total);
+                let out = serde_json::json!({
+                    "items": items,
+                    "has_more": has_more,
+                    "total": total,
+                    "offset": offset,
+                    "limit": limit,
+                    "_request_id": request_id,
+                });
+                call_cb(
+                    cb,
+                    ud,
+                    EV_AWARDS_OK,
+                    &serde_json::to_string(&out).unwrap_or_default(),
+                );
+            }
+            Err(e) => call_cb(
+                cb,
+                ud,
+                EV_AWARDS_ERR,
+                &serde_json::json!({
+                    "error": e.to_string(),
+                    "offset": offset,
+                    "limit": limit,
+                    "_request_id": request_id,
+                })
+                .to_string(),
+            ),
+        }
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_get_award_albums(
+    ptr: *mut Backend,
+    award_id: *const c_char,
+    genre_ids: *const c_char,
+    limit: u32,
+    offset: u32,
+    request_id: u64,
+) {
+    let inner = &(*ptr).0;
+    let award_id = CStr::from_ptr(award_id).to_string_lossy().into_owned();
+    let genre_ids = CStr::from_ptr(genre_ids).to_string_lossy().into_owned();
+    let client = inner.client.clone();
+    let cb = inner.cb;
+    let ud = inner.ud;
+    spawn(inner, async move {
+        let result = client
+            .lock()
+            .await
+            .get_award_albums(&award_id, &genre_ids, limit, offset)
+            .await;
+        match result {
+            Ok(body) => {
+                let raw_items = extract_search_items(&body);
+                let total = extract_total(&body);
+                let has_more = extract_has_more(&body, limit, offset, total);
+                let mut out = serde_json::json!({
+                    "items": raw_items,
+                    "has_more": has_more,
+                    "award_id": award_id,
+                    "genre_ids": genre_ids,
+                    "offset": offset,
+                    "limit": limit,
+                    "_request_id": request_id,
+                });
+                if let Some(total) = total {
+                    out["total"] = serde_json::json!(total);
+                }
+                call_cb(
+                    cb,
+                    ud,
+                    EV_AWARD_ALBUMS_OK,
+                    &serde_json::to_string(&out).unwrap_or_default(),
+                );
+            }
+            Err(e) => {
+                let payload = serde_json::json!({
+                    "error": e.to_string(),
+                    "award_id": award_id,
+                    "genre_ids": genre_ids,
+                    "offset": offset,
+                    "limit": limit,
+                    "_request_id": request_id,
+                });
+                call_cb(cb, ud, EV_AWARD_ALBUMS_ERR, &payload.to_string());
+            }
+        }
+    });
+}
+
 // ---------- Browse (genres / featured) ----------
 
 #[no_mangle]
@@ -952,6 +1285,7 @@ pub unsafe extern "C" fn qobuz_backend_get_featured_albums(
     kind: *const c_char,
     limit: u32,
     offset: u32,
+    request_id: u64,
 ) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
@@ -977,6 +1311,7 @@ pub unsafe extern "C" fn qobuz_backend_get_featured_albums(
                     "genre_ids": genre_ids_str,
                     "offset": offset,
                     "limit": limit,
+                    "_request_id": request_id,
                 });
                 call_cb(
                     cb,
@@ -997,6 +1332,7 @@ pub unsafe extern "C" fn qobuz_backend_get_featured_playlists(
     kind: *const c_char,
     limit: u32,
     offset: u32,
+    request_id: u64,
 ) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
@@ -1022,6 +1358,7 @@ pub unsafe extern "C" fn qobuz_backend_get_featured_playlists(
                     "genre_ids": genre_ids_str,
                     "offset": offset,
                     "limit": limit,
+                    "_request_id": request_id,
                 });
                 call_cb(
                     cb,
@@ -1042,6 +1379,7 @@ pub unsafe extern "C" fn qobuz_backend_discover_playlists(
     tags: *const c_char,
     limit: u32,
     offset: u32,
+    request_id: u64,
 ) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
@@ -1067,6 +1405,7 @@ pub unsafe extern "C" fn qobuz_backend_discover_playlists(
                     "tags": tags_str,
                     "offset": offset,
                     "limit": limit,
+                    "_request_id": request_id,
                 });
                 call_cb(
                     cb,
@@ -1086,6 +1425,7 @@ pub unsafe extern "C" fn qobuz_backend_search_playlists(
     query: *const c_char,
     limit: u32,
     offset: u32,
+    request_id: u64,
 ) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
@@ -1109,6 +1449,7 @@ pub unsafe extern "C" fn qobuz_backend_search_playlists(
                     "query": query_str,
                     "offset": offset,
                     "limit": limit,
+                    "_request_id": request_id,
                 });
                 call_cb(
                     cb,
@@ -1204,14 +1545,29 @@ pub unsafe extern "C" fn qobuz_backend_get_fav_tracks(ptr: *mut Backend, offset:
     let ud = inner.ud;
     spawn(inner, async move {
         let result = client.lock().await.get_fav_tracks(offset, limit).await;
-        let (ev, json) = match result {
-            Ok(r) => (
-                EV_FAV_TRACKS_OK,
-                serde_json::to_string(&r).unwrap_or_default(),
+        match result {
+            Ok((r, all_ids)) => {
+                let mut value = serde_json::to_value(&r).unwrap_or_default();
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "favorite_ids".to_string(),
+                        serde_json::json!(all_ids),
+                    );
+                }
+                call_cb(cb, ud, EV_FAV_TRACKS_OK, &serde_json::to_string(&value).unwrap_or_default());
+            }
+            Err(e) => call_cb(
+                cb,
+                ud,
+                EV_FAV_TRACKS_ERR,
+                &serde_json::json!({
+                    "error": e.to_string(),
+                    "offset": offset,
+                    "limit": limit,
+                })
+                .to_string(),
             ),
-            Err(e) => (EV_GENERIC_ERR, err_json(&e.to_string())),
-        };
-        call_cb(cb, ud, ev, &json);
+        }
     });
 }
 
@@ -1223,14 +1579,31 @@ pub unsafe extern "C" fn qobuz_backend_get_fav_albums(ptr: *mut Backend, offset:
     let ud = inner.ud;
     spawn(inner, async move {
         let result = client.lock().await.get_fav_albums(offset, limit).await;
-        let (ev, json) = match result {
-            Ok(r) => (
-                EV_FAV_ALBUMS_OK,
-                serde_json::to_string(&r).unwrap_or_default(),
+        match result {
+            Ok(r) => {
+                let mut value = serde_json::to_value(&r).unwrap_or_default();
+                if let Ok(ids) = client.lock().await.get_favorite_ids().await {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert(
+                            "favorite_ids".to_string(),
+                            serde_json::json!(ids.albums),
+                        );
+                    }
+                }
+                call_cb(cb, ud, EV_FAV_ALBUMS_OK, &serde_json::to_string(&value).unwrap_or_default());
+            }
+            Err(e) => call_cb(
+                cb,
+                ud,
+                EV_FAV_ALBUMS_ERR,
+                &serde_json::json!({
+                    "error": e.to_string(),
+                    "offset": offset,
+                    "limit": limit,
+                })
+                .to_string(),
             ),
-            Err(e) => (EV_GENERIC_ERR, err_json(&e.to_string())),
-        };
-        call_cb(cb, ud, ev, &json);
+        }
     });
 }
 
@@ -1242,14 +1615,31 @@ pub unsafe extern "C" fn qobuz_backend_get_fav_artists(ptr: *mut Backend, offset
     let ud = inner.ud;
     spawn(inner, async move {
         let result = client.lock().await.get_fav_artists(offset, limit).await;
-        let (ev, json) = match result {
-            Ok(r) => (
-                EV_FAV_ARTISTS_OK,
-                serde_json::to_string(&r).unwrap_or_default(),
+        match result {
+            Ok(r) => {
+                let mut value = serde_json::to_value(&r).unwrap_or_default();
+                if let Ok(ids) = client.lock().await.get_favorite_ids().await {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert(
+                            "favorite_ids".to_string(),
+                            serde_json::json!(ids.artists),
+                        );
+                    }
+                }
+                call_cb(cb, ud, EV_FAV_ARTISTS_OK, &serde_json::to_string(&value).unwrap_or_default());
+            }
+            Err(e) => call_cb(
+                cb,
+                ud,
+                EV_FAV_ARTISTS_ERR,
+                &serde_json::json!({
+                    "error": e.to_string(),
+                    "offset": offset,
+                    "limit": limit,
+                })
+                .to_string(),
             ),
-            Err(e) => (EV_GENERIC_ERR, err_json(&e.to_string())),
-        };
-        call_cb(cb, ud, ev, &json);
+        }
     });
 }
 
@@ -1779,6 +2169,83 @@ pub unsafe extern "C" fn qobuz_backend_create_playlist(ptr: *mut Backend, name: 
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_rename_playlist(
+    ptr: *mut Backend,
+    playlist_id: i64,
+    name: *const c_char,
+) {
+    let inner = &(*ptr).0;
+    let name = CStr::from_ptr(name).to_string_lossy().into_owned();
+    let client = inner.client.clone();
+    let cb = inner.cb;
+    let ud = inner.ud;
+    spawn(inner, async move {
+        match client.lock().await.update_playlist(playlist_id, &name).await {
+            Ok(()) => call_cb(
+                cb,
+                ud,
+                EV_PLAYLIST_UPDATED,
+                &serde_json::json!({"playlist_id": playlist_id, "name": name}).to_string(),
+            ),
+            Err(e) => call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
+        }
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_duplicate_playlist(
+    ptr: *mut Backend,
+    playlist_id: i64,
+    new_name: *const c_char,
+) {
+    let inner = &(*ptr).0;
+    let new_name = CStr::from_ptr(new_name).to_string_lossy().into_owned();
+    let client = inner.client.clone();
+    let cb = inner.cb;
+    let ud = inner.ud;
+    spawn(inner, async move {
+        let result: anyhow::Result<api::models::PlaylistDto> = async {
+            let source = client.lock().await.get_playlist_all(playlist_id).await?;
+            let track_ids: Vec<i64> = source
+                .tracks
+                .and_then(|t| t.items)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            let created = client.lock().await.create_playlist(&new_name).await?;
+            let new_id = created
+                .id
+                .ok_or_else(|| anyhow::anyhow!("created playlist has no id"))?;
+            for chunk in track_ids.chunks(50) {
+                // Release the client lock before attempting cleanup on failure;
+                // a guard created in an `if let` scrutinee lives through the body.
+                let add_result = client
+                    .lock()
+                    .await
+                    .add_tracks_to_playlist(new_id, chunk, false)
+                    .await;
+                if let Err(e) = add_result {
+                    let _ = client.lock().await.delete_playlist(new_id).await;
+                    return Err(e);
+                }
+            }
+            Ok(created)
+        }
+        .await;
+        match result {
+            Ok(p) => call_cb(
+                cb,
+                ud,
+                EV_PLAYLIST_DUPLICATED,
+                &serde_json::to_string(&p).unwrap_or_default(),
+            ),
+            Err(e) => call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
+        }
+    });
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_delete_playlist(ptr: *mut Backend, playlist_id: i64) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
@@ -1908,7 +2375,18 @@ pub unsafe extern "C" fn qobuz_backend_download_track(
     spawn(inner, async move {
         let result = async {
             let track = client.lock().await.get_track(track_id).await?;
-            let download = client.lock().await.get_track_download_url(track_id, format).await?;
+            let track = enrich_track_album_metadata(&client, track).await;
+            let download = client
+                .lock()
+                .await
+                .get_track_download_url(track_id, format)
+                .await
+                .unwrap_or_else(|err| {
+                    eprintln!(
+                        "[download] direct URL lookup failed for track {track_id}: {err}; trying backup flow"
+                    );
+                    fallback_file_url(format)
+                });
             let ext = file_extension(&download, format);
             let audio = build_audio_profile(&download, track.album.as_ref(), format);
             let title = track_title(&track);
@@ -1938,12 +2416,12 @@ pub unsafe extern "C" fn qobuz_backend_download_track(
                 None
             };
 
-            let stream_url = download.url.ok_or_else(|| anyhow::anyhow!("download URL missing"))?;
+
             download_audio_with_backup(
                 client.clone(),
                 track_id,
                 format,
-                &stream_url,
+                download.url.as_deref(),
                 &out_path,
                 &cancel,
                 |downloaded, total| {
@@ -1965,7 +2443,39 @@ pub unsafe extern "C" fn qobuz_backend_download_track(
             )
             .await?;
 
-            let tag_meta = build_tag_metadata(&settings, &track, &title, 1, 1, None, None);
+            let disc_total = track
+                .album
+                .as_ref()
+                .and_then(|album| album.media_count)
+                .filter(|count| *count > 0)
+                .unwrap_or(1);
+            let track_total = track
+                .album
+                .as_ref()
+                .and_then(|album| album.tracks_count)
+                .filter(|count| *count > 0)
+                .unwrap_or(1);
+            let lyrics = if settings.fetch_lyrics {
+                client
+                    .lock()
+                    .await
+                    .get_track_lyrics(track_id)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let tag_meta = build_tag_metadata(
+                &settings,
+                &track,
+                &title,
+                disc_total,
+                track_total,
+                None,
+                None,
+                lyrics.as_deref(),
+            );
             tag_audio_file(
                 &out_path,
                 &ext,
@@ -2045,18 +2555,7 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
                 .await
                 .get_track_download_url(tracks[0].id, format)
                 .await
-                .unwrap_or(api::models::TrackFileUrlDto {
-                    track_id: None,
-                    duration: None,
-                    url: None,
-                    url_template: None,
-                    n_segments: None,
-                    format_id: Some(format.id()),
-                    mime_type: None,
-                    sampling_rate: None,
-                    bit_depth: None,
-                    key: None,
-                });
+                .unwrap_or_else(|_| fallback_file_url(format));
             let audio = build_audio_profile(&preview, Some(&album), format);
             let folder = album_folder_path(&settings, "qobuz", &album_id, album_title, album_artist, &year, &audio);
             emit_download_started(cb, ud, "album", &album_id, transfer_id, album_title, tracks.len());
@@ -2072,7 +2571,10 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
             }
 
             let total_tracks = tracks.len();
-            let disc_total = max_disc_number(&tracks);
+            let disc_total = album
+                .media_count
+                .filter(|count| *count > 0)
+                .unwrap_or_else(|| max_disc_number(&tracks));
             let shared_cover = if settings.embed_artwork {
                 prepare_cover_art(
                     cover_art_url(Some(&album)),
@@ -2092,7 +2594,18 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
                 let metadata_track = track_with_album_metadata(track, &album);
                 let title = track_title(&metadata_track);
                 let track_result = async {
-                    let download = client.lock().await.get_track_download_url(metadata_track.id, format).await?;
+                    let download = client
+                        .lock()
+                        .await
+                        .get_track_download_url(metadata_track.id, format)
+                        .await
+                        .unwrap_or_else(|err| {
+                            eprintln!(
+                                "[download] direct URL lookup failed for track {}: {err}; trying backup flow",
+                                metadata_track.id
+                            );
+                            fallback_file_url(format)
+                        });
                     let ext = file_extension(&download, format);
                     let out_path = track_output_path(
                         &settings,
@@ -2105,12 +2618,12 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
                         None,
                         None,
                     );
-                    let stream_url = download.url.ok_or_else(|| anyhow::anyhow!("download URL missing"))?;
+
                     download_audio_with_backup(
                         client.clone(),
                         metadata_track.id,
                         format,
-                        &stream_url,
+                        download.url.as_deref(),
                         &out_path,
                         &cancel,
                         |downloaded, total| {
@@ -2131,6 +2644,17 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
                         },
                     )
                     .await?;
+                    let lyrics = if settings.fetch_lyrics {
+                        client
+                            .lock()
+                            .await
+                            .get_track_lyrics(metadata_track.id)
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
                     let tag_meta = build_tag_metadata(
                         &settings,
                         &metadata_track,
@@ -2139,6 +2663,7 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
                         total_tracks as i32,
                         None,
                         None,
+                        lyrics.as_deref(),
                     );
                     tag_audio_file(
                         &out_path,
@@ -2238,7 +2763,11 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
                 if cancel.load(Ordering::Relaxed) {
                     anyhow::bail!(CANCELLED_ERROR);
                 }
-                let metadata_track = if has_album_metadata(track) {
+                let base_track = if has_album_metadata(track)
+                    && has_rich_album_metadata(track)
+                    && track.isrc.as_deref().is_some_and(|v| !v.trim().is_empty())
+                    && track.copyright.as_deref().is_some_and(|v| !v.trim().is_empty())
+                {
                     track.clone()
                 } else {
                     client
@@ -2248,6 +2777,7 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
                         .await
                         .unwrap_or_else(|_| track.clone())
                 };
+                let metadata_track = enrich_track_album_metadata(&client, base_track).await;
                 let title = track_title(&metadata_track);
                 let playlist_position = if settings.renumber_playlist_tracks {
                     Some(index + 1)
@@ -2255,7 +2785,18 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
                     None
                 };
                 let track_result = async {
-                    let download = client.lock().await.get_track_download_url(metadata_track.id, format).await?;
+                    let download = client
+                        .lock()
+                        .await
+                        .get_track_download_url(metadata_track.id, format)
+                        .await
+                        .unwrap_or_else(|err| {
+                            eprintln!(
+                                "[download] direct URL lookup failed for track {}: {err}; trying backup flow",
+                                metadata_track.id
+                            );
+                            fallback_file_url(format)
+                        });
                     let ext = file_extension(&download, format);
                     let out_path = track_output_path(
                         &settings,
@@ -2279,12 +2820,12 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
                     } else {
                         None
                     };
-                    let stream_url = download.url.ok_or_else(|| anyhow::anyhow!("download URL missing"))?;
+
                     download_audio_with_backup(
                         client.clone(),
                         metadata_track.id,
                         format,
-                        &stream_url,
+                        download.url.as_deref(),
                         &out_path,
                         &cancel,
                         |downloaded, total| {
@@ -2305,14 +2846,32 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
                         },
                     )
                     .await?;
+                    let playlist_disc_total = metadata_track
+                        .album
+                        .as_ref()
+                        .and_then(|album| album.media_count)
+                        .filter(|count| *count > 0)
+                        .unwrap_or(1);
+                    let lyrics = if settings.fetch_lyrics {
+                        client
+                            .lock()
+                            .await
+                            .get_track_lyrics(metadata_track.id)
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
                     let tag_meta = build_tag_metadata(
                         &settings,
                         &metadata_track,
                         &title,
-                        1,
+                        playlist_disc_total,
                         total_tracks as i32,
                         Some(name),
                         playlist_position,
+                        lyrics.as_deref(),
                     );
                     tag_audio_file(
                         &out_path,
@@ -2384,5 +2943,80 @@ pub unsafe extern "C" fn qobuz_backend_cancel_all_downloads(ptr: *mut Backend) {
     let inner = &(*ptr).0;
     for cancel in inner.download_cancels.blocking_lock().values() {
         cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod award_parse_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_award_explore_payloads() {
+        let wrapped = serde_json::json!({
+            "awards": {
+                "items": [{
+                    "id": 74,
+                    "name": "Best New Music",
+                    "slug": "best-new-music",
+                    "publication": { "id": 9, "name": "Pitchfork", "slug": "pitchfork" }
+                }],
+                "has_more": false
+            }
+        });
+        let items = extract_search_items(&wrapped);
+        assert_eq!(items.len(), 1);
+        let award = normalize_award(&items[0]);
+        assert_eq!(award["id"], "74");
+        assert_eq!(award["name"], "Best New Music");
+        assert_eq!(award["publication_id"], "9");
+        assert_eq!(award["publication_name"], "Pitchfork");
+        let list = serde_json::json!({
+            "items": [{ "award_id": "151", "name": "Album de la semaine Qobuz",
+                        "publication_name": "Qobuz" }],
+            "limit": 50,
+            "offset": 0,
+            "total": 1,
+            "has_more": false
+        });
+        let list_items = extract_search_items(&list);
+        assert_eq!(list_items.len(), 1);
+        let second = normalize_award(&list_items[0]);
+        assert_eq!(second["id"], "151");
+        assert_eq!(second["publication_name"], "Qobuz");
+        assert!(!extract_has_more(&list, 50, 0, Some(1)));
+
+        let explore = serde_json::json!({
+            "items": [{
+                "id": 74,
+                "name": "Pitchfork: Best New Music",
+                "magazine": { "id": 9, "name": "Pitchfork", "slug": "pitchfork" }
+            }]
+        });
+        let explore_items = extract_search_items(&explore);
+        let magazine_award = normalize_award(&explore_items[0]);
+        assert_eq!(magazine_award["publication_id"], "9");
+        assert_eq!(magazine_award["publication_name"], "Pitchfork");
+        assert_eq!(magazine_award["publication_slug"], "pitchfork");
+    }
+
+    #[test]
+    fn extracts_award_album_pages() {
+        let top_level = serde_json::json!({
+            "items": [{ "id": "a1", "title": "Album" }],
+            "has_more": true
+        });
+        assert_eq!(extract_search_items(&top_level).len(), 1);
+        assert!(extract_has_more(&top_level, 100, 0, None));
+
+        let wrapped = serde_json::json!({
+            "albums": {
+                "items": [{ "id": "a2", "title": "Album 2" }],
+                "total": 120
+            }
+        });
+        assert_eq!(extract_search_items(&wrapped).len(), 1);
+        assert_eq!(extract_total(&wrapped), Some(120));
+        assert!(extract_has_more(&wrapped, 100, 0, Some(120)));
+        assert!(!extract_has_more(&wrapped, 100, 200, Some(120)));
     }
 }

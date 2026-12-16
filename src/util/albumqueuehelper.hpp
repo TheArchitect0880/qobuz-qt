@@ -18,6 +18,8 @@ public:
     explicit AlbumQueueHelper(QobuzBackend *backend, PlayQueue *queue, QObject *parent = nullptr)
         : QObject(parent), m_backend(backend), m_queue(queue)
     {
+        if (!m_backend || !m_queue)
+            return;
         connect(m_backend, &QobuzBackend::albumLookupLoaded, this, [this](const QJsonObject &album) {
             if (m_pendingId.isEmpty()) return;
             const quint64 responseRequest = static_cast<quint64>(album["_request_id"].toDouble());

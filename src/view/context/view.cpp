@@ -1,16 +1,20 @@
 #include "view.hpp"
+#include "../../util/album.hpp"
+#include "../../util/artworkcache.hpp"
+#include "../../util/style.hpp"
 
 #include <QWidget>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
-#include <QNetworkRequest>
 
 namespace Context
 {
 
 static const QString kButtonStyle = QStringLiteral(
-    "QPushButton { border: none; background: none; padding: 0; margin: 0; text-align: center; }"
+    "QPushButton { border: none; background: none; padding: 0; margin: 0; text-align: center;"
+    "  border-radius: 3px; }"
     "QPushButton:enabled:hover { color: #FFB232; }"
+    "QPushButton:focus { color: #FFD27A; background: #222; }"
     "QPushButton:!enabled { color: palette(text); }"
 );
 
@@ -21,8 +25,16 @@ View::View(QobuzBackend *backend, QWidget *parent)
     setObjectName(QStringLiteral("contextDock"));
     setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable | QDockWidget::DockWidgetClosable);
 
-    m_nam = new QNetworkAccessManager(this);
-    connect(m_nam, &QNetworkAccessManager::finished, this, &View::onArtReady);
+    connect(&ArtworkCache::instance(), &ArtworkCache::loaded, this,
+            [this](const QString &url, const QPixmap &pixmap) {
+        if (url == m_currentArtUrl)
+            m_albumArt->setPixmap(pixmap);
+    });
+    connect(&ArtworkCache::instance(), &ArtworkCache::failed, this,
+            [this](const QString &url) {
+        if (url == m_currentArtUrl)
+            m_albumArt->setPixmap(QPixmap());
+    });
 
     auto *container = new QWidget(this);
     auto *layout = new QVBoxLayout(container);
@@ -104,11 +116,7 @@ View::View(QobuzBackend *backend, QWidget *parent)
     m_favBtn->setFlat(true);
     m_favBtn->setFixedHeight(28);
     m_favBtn->setCursor(Qt::PointingHandCursor);
-    m_favBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { border: 1px solid #555; border-radius: 4px; padding: 2px 12px;"
-        "  background: #2a2a2a; color: #ccc; font-weight: bold; }"
-        "QPushButton:hover { border-color: #FFB232; color: #FFB232; }"
-        "QPushButton:pressed { background: #333; }"));
+    m_favBtn->setStyleSheet(AppStyle::neutralButtonStyle());
     m_favBtn->setText(tr("♡  Favourite"));
     m_favBtn->hide();
     layout->addWidget(m_favBtn, 0, Qt::AlignCenter);
@@ -150,10 +158,11 @@ void View::onTrackChanged(const QJsonObject &track)
     m_currentTrack = track;
 
     const QString title  = track["title"].toString();
-    const QString artist = track["performer"].toObject()["name"].toString().isEmpty()
-        ? track["album"].toObject()["artist"].toObject()["name"].toString()
-        : track["performer"].toObject()["name"].toString();
-    const QString albumTitle = track["album"].toObject()["title"].toString();
+    const QJsonObject album = track["album"].toObject();
+    QString artist = track["performer"].toObject()["name"].toString().trimmed();
+    if (artist.isEmpty())
+        artist = AlbumInfo::artistName(album);
+    const QString albumTitle = AlbumInfo::displayTitle(album);
 
     m_title->setText(title.isEmpty() ? tr("Not playing") : title);
 
@@ -172,7 +181,6 @@ void View::onTrackChanged(const QJsonObject &track)
     m_albumBtn->setVisible(!albumTitle.isEmpty());
 
     // Quality info (track-specific first, then album fallback)
-    const QJsonObject album = track["album"].toObject();
     int bits = track["maximum_bit_depth"].toInt();
     double rate = track["maximum_sampling_rate"].toDouble();
     if (bits <= 0)
@@ -205,8 +213,13 @@ void View::onTrackChanged(const QJsonObject &track)
         m_albumArt->setPixmap(QPixmap());
     } else if (artUrl != m_currentArtUrl) {
         m_currentArtUrl = artUrl;
-        m_albumArt->setPixmap(QPixmap());
-        m_nam->get(QNetworkRequest(QUrl(artUrl)));
+        const QPixmap cached = ArtworkCache::instance().pixmap(artUrl);
+        if (!cached.isNull()) {
+            m_albumArt->setPixmap(cached);
+        } else {
+            m_albumArt->setPixmap(QPixmap());
+            ArtworkCache::instance().request(artUrl);
+        }
     }
 }
 
@@ -218,35 +231,11 @@ void View::updateFavButton()
     const bool isFav = m_favTrackIds.contains(trackId);
     if (isFav) {
         m_favBtn->setText(tr("♥  Favourited"));
-        m_favBtn->setStyleSheet(QStringLiteral(
-            "QPushButton { border: 1px solid #FFB232; border-radius: 4px; padding: 2px 12px;"
-            "  background: #2a2a2a; color: #FFB232; font-weight: bold; }"
-            "QPushButton:hover { background: #333; }"
-            "QPushButton:pressed { background: #3a3a3a; }"));
+        m_favBtn->setStyleSheet(AppStyle::favoriteActiveButtonStyle());
     } else {
         m_favBtn->setText(tr("♡  Favourite"));
-        m_favBtn->setStyleSheet(QStringLiteral(
-            "QPushButton { border: 1px solid #555; border-radius: 4px; padding: 2px 12px;"
-            "  background: #2a2a2a; color: #ccc; font-weight: bold; }"
-            "QPushButton:hover { border-color: #FFB232; color: #FFB232; }"
-            "QPushButton:pressed { background: #333; }"));
+        m_favBtn->setStyleSheet(AppStyle::neutralButtonStyle());
     }
-}
-
-void View::onArtReady(QNetworkReply *reply)
-{
-    reply->deleteLater();
-    if (reply->url().toString() != m_currentArtUrl)
-        return;
-    if (reply->error() != QNetworkReply::NoError) {
-        m_albumArt->setPixmap(QPixmap());
-        return;
-    }
-    QPixmap pix;
-    if (pix.loadFromData(reply->readAll()))
-        m_albumArt->setPixmap(pix);
-    else
-        m_albumArt->setPixmap(QPixmap());
 }
 
 } // namespace Context

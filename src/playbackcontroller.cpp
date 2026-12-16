@@ -120,6 +120,7 @@ void PlaybackController::beginPlay(quint64 entryUid)
     invalidateAutoplay();
     m_waitingForGapless = false;
     m_prefetchFailedEntryUid = 0;
+    emit playbackRequested();
 
     const quint64 requestId = m_nextRequestId++;
     m_pending.active = true;

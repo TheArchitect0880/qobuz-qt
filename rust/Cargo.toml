@@ -29,7 +29,6 @@ anyhow = "1"
 thiserror = "2"
 md5 = "0.7"
 dirs = "5"
-toml = "0.8"
 id3 = "1"
 metaflac = "0.2"
 

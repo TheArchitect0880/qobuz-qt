@@ -98,6 +98,50 @@ target_include_directories(tracklistmodel_test PRIVATE "${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(tracklistmodel_test PRIVATE Qt6::Core Qt6::Gui)
 add_test(NAME tracklistmodel_test COMMAND tracklistmodel_test)
 
+add_executable(favorites_autoload_test
+    tests/favorites_autoload_test.cpp
+    src/view/favartistsview.cpp
+    src/view/favartistsview.hpp
+    src/view/artistlistview.hpp
+    src/util/pagination.hpp
+    src/util/style.hpp
+)
+target_include_directories(favorites_autoload_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(favorites_autoload_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
+add_test(NAME favorites_autoload_test COMMAND favorites_autoload_test)
+set_tests_properties(favorites_autoload_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+)
+
+add_executable(favorites_albums_test
+    tests/favorites_albums_test.cpp
+    src/backend/qobuzbackend.hpp
+    src/playqueue.cpp
+    src/playqueue.hpp
+    src/view/favalbumsview.cpp
+    src/view/favalbumsview.hpp
+    src/view/albumgridview.cpp
+    src/view/albumgridview.hpp
+    src/view/albumlistview.hpp
+    src/util/album.hpp
+    src/util/albumqueuehelper.hpp
+    src/util/artworkcache.cpp
+    src/util/artworkcache.hpp
+    src/util/colors.hpp
+    src/util/pagination.hpp
+    src/util/settings.hpp
+    src/util/style.hpp
+)
+target_include_directories(favorites_albums_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/include"
+)
+target_link_libraries(favorites_albums_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
+add_test(NAME favorites_albums_test COMMAND favorites_albums_test)
+set_tests_properties(favorites_albums_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+)
+
 add_test(NAME rust_auth_test
     COMMAND ${CARGO_CMD} test --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml" --lib
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"

@@ -70,6 +70,23 @@ int main(int argc, char **argv)
     check(!model.removeTrackByPlaylistId(999),
           "unknown playlist-track id is a no-op");
 
+    // Paged favorite lists append rows with continuing sequential numbering.
+    {
+        TrackListModel paged;
+        paged.setTracks(QJsonArray{track(10, 0, QStringLiteral("One")),
+                                  track(11, 0, QStringLiteral("Two"))},
+                        false, true);
+        paged.setFavIds({11});
+        paged.appendTracks(QJsonArray{track(12, 0, QStringLiteral("Three"))},
+                           false, true);
+        check(ids(paged) == QVector<int>({10, 11, 12}),
+              "appendTracks keeps earlier rows in order");
+        check(paged.data(paged.index(2, TrackListModel::ColNumber),
+                         Qt::DisplayRole).toInt() == 3,
+              "appended favorite rows continue sequential numbering");
+        check(paged.isFav(11), "favorite markers survive appending a page");
+    }
+
     if (failures > 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

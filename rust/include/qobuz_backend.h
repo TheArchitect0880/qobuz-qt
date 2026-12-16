@@ -59,6 +59,15 @@ enum QobuzEvent {
     EV_AUTH_EXPIRED          = 45,
     EV_AUTH_REFRESH_FAILED   = 46,
     EV_ARTIST_RELEASES_ERR   = 47,
+    EV_PLAYLIST_UPDATED      = 48,
+    EV_PLAYLIST_DUPLICATED   = 49,
+    EV_AWARDS_OK             = 50,
+    EV_AWARDS_ERR            = 51,
+    EV_AWARD_ALBUMS_OK       = 52,
+    EV_AWARD_ALBUMS_ERR      = 53,
+    EV_FAV_TRACKS_ERR        = 54,
+    EV_FAV_ALBUMS_ERR        = 55,
+    EV_FAV_ARTISTS_ERR       = 56,
 };
 
 // Callback signature
@@ -127,13 +136,17 @@ void qobuz_backend_get_albums_tracks(QobuzBackendOpaque *backend, const char *al
 
 // Browse
 void qobuz_backend_get_genres(QobuzBackendOpaque *backend);
-void qobuz_backend_get_featured_albums(QobuzBackendOpaque *backend, const char *genre_ids, const char *kind, uint32_t limit, uint32_t offset);
-void qobuz_backend_get_featured_playlists(QobuzBackendOpaque *backend, const char *genre_ids, const char *kind, uint32_t limit, uint32_t offset);
-void qobuz_backend_discover_playlists(QobuzBackendOpaque *backend, const char *genre_ids, const char *tags, uint32_t limit, uint32_t offset);
-void qobuz_backend_search_playlists(QobuzBackendOpaque *backend, const char *query, uint32_t limit, uint32_t offset);
+void qobuz_backend_get_awards(QobuzBackendOpaque *backend, uint32_t limit, uint32_t offset, uint64_t request_id);
+void qobuz_backend_get_award_albums(QobuzBackendOpaque *backend, const char *award_id, const char *genre_ids, uint32_t limit, uint32_t offset, uint64_t request_id);
+void qobuz_backend_get_featured_albums(QobuzBackendOpaque *backend, const char *genre_ids, const char *kind, uint32_t limit, uint32_t offset, uint64_t request_id);
+void qobuz_backend_get_featured_playlists(QobuzBackendOpaque *backend, const char *genre_ids, const char *kind, uint32_t limit, uint32_t offset, uint64_t request_id);
+void qobuz_backend_discover_playlists(QobuzBackendOpaque *backend, const char *genre_ids, const char *tags, uint32_t limit, uint32_t offset, uint64_t request_id);
+void qobuz_backend_search_playlists(QobuzBackendOpaque *backend, const char *query, uint32_t limit, uint32_t offset, uint64_t request_id);
 
 // Playlist management
 void qobuz_backend_create_playlist(QobuzBackendOpaque *backend, const char *name);
+void qobuz_backend_rename_playlist(QobuzBackendOpaque *backend, int64_t playlist_id, const char *name);
+void qobuz_backend_duplicate_playlist(QobuzBackendOpaque *backend, int64_t playlist_id, const char *new_name);
 void qobuz_backend_delete_playlist(QobuzBackendOpaque *backend, int64_t playlist_id);
 void qobuz_backend_add_track_to_playlist(QobuzBackendOpaque *backend, int64_t playlist_id, int64_t track_id);
 void qobuz_backend_delete_track_from_playlist(QobuzBackendOpaque *backend, int64_t playlist_id, int64_t playlist_track_id);

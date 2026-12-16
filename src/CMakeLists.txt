@@ -28,6 +28,14 @@ target_sources(qobuz-qt PRIVATE
     view/queuepanel.hpp
     view/queuepanel.cpp
     view/albumlistview.hpp
+    view/albumgridview.hpp
+    view/albumgridview.cpp
+    view/favalbumsview.hpp
+    view/favalbumsview.cpp
+    view/favartistsview.hpp
+    view/favartistsview.cpp
+    view/awardsview.hpp
+    view/awardsview.cpp
     view/artistlistview.hpp
     view/artistview.hpp
     view/artistview.cpp
@@ -59,9 +67,13 @@ target_sources(qobuz-qt PRIVATE
     widget/clickableslider.hpp
     widget/volumebutton.hpp
 
-    # Utils (header-only)
+    # Utils
+    util/album.hpp
+    util/artworkcache.hpp
+    util/artworkcache.cpp
     util/icon.hpp
     util/settings.hpp
+    util/style.hpp
     util/albumqueuehelper.hpp
 )
 

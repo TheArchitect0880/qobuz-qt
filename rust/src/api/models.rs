@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 // --- Auth ---
 
@@ -54,6 +54,11 @@ pub struct TrackDto {
     pub performer: Option<ArtistDto>,
     pub composer: Option<ArtistDto>,
     pub work: Option<String>,
+    pub isrc: Option<String>,
+    pub copyright: Option<String>,
+    pub performers: Option<String>,
+    pub release_date_original: Option<String>,
+    pub description: Option<String>,
     pub media_number: Option<i32>,
     pub parental_warning: Option<bool>,
     pub streamable: Option<bool>,
@@ -93,18 +98,29 @@ pub struct TrackFileUrlDto {
 pub struct AlbumDto {
     pub id: Option<String>,
     pub title: Option<String>,
+    pub version: Option<String>,
+    pub parental_warning: Option<bool>,
     pub artist: Option<ArtistDto>,
+    pub artists: Option<Vec<ArtistDto>>,
     pub tracks_count: Option<i32>,
     pub duration: Option<i64>,
     pub genre: Option<GenreDto>,
     pub image: Option<ImageDto>,
     pub label: Option<LabelDto>,
     pub release_date_original: Option<String>,
+    pub media_count: Option<i32>,
+    pub upc: Option<String>,
+    pub description: Option<String>,
+    pub copyright: Option<String>,
+    pub composer: Option<ArtistDto>,
+    pub replaygain_album_gain: Option<f64>,
+    pub replaygain_album_peak: Option<f64>,
     pub maximum_bit_depth: Option<i32>,
     pub maximum_sampling_rate: Option<f64>,
     pub hires_streamable: Option<bool>,
     pub streamable: Option<bool>,
     pub release_type: Option<String>,
+    pub awards: Option<Vec<serde_json::Value>>,
     pub tracks: Option<TracksWrapper>,
 }
 
@@ -118,9 +134,26 @@ pub struct TracksWrapper {
 
 // --- Artist ---
 
+fn deserialize_opt_artist_name<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::String(name)) => Some(name),
+        Some(serde_json::Value::Object(map)) => map
+            .get("display")
+            .and_then(|v| v.as_str())
+            .or_else(|| map.get("name").and_then(|v| v.as_str()))
+            .map(str::to_string),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct ArtistDto {
     pub id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_opt_artist_name")]
     pub name: Option<String>,
     pub albums_count: Option<i32>,
     pub image: Option<ImageDto>,
@@ -258,4 +291,30 @@ impl Format {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn album_preserves_artists_and_parses_display_names() {
+        let album: AlbumDto = serde_json::from_value(serde_json::json!({
+            "id": "award-album",
+            "title": "Award Album",
+            "artists": [
+                { "id": 1, "name": "Artist A", "roles": ["main-artist"] },
+                { "id": 2, "name": { "display": "Artist B" } }
+            ]
+        }))
+        .unwrap();
+        assert!(album.artist.is_none());
+        let artists = album.artists.clone().unwrap();
+        assert_eq!(artists[0].name.as_deref(), Some("Artist A"));
+        assert_eq!(artists[1].name.as_deref(), Some("Artist B"));
+
+        let value = serde_json::to_value(&album).unwrap();
+        assert_eq!(value["artists"][0]["name"], "Artist A");
+        assert_eq!(value["artists"][1]["name"], "Artist B");
+    }
 }

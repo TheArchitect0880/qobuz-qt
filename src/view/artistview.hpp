@@ -19,10 +19,9 @@ class QButtonGroup;
 class QHideEvent;
 class QListWidget;
 class QMenu;
-class QNetworkAccessManager;
-class QNetworkReply;
 class QScrollArea;
 class QListWidgetItem;
+class QTimer;
 class ArtistAlbumGrid;
 class AlbumQueueHelper;
 
@@ -58,6 +57,7 @@ public:
     void setUserPlaylists(const QVector<QPair<qint64, QString>> &playlists);
     void setPlayingTrackId(qint64 id);
     void onDeepShuffleTracks(const QJsonArray &tracks, quint64 requestId);
+    void cancelPendingDeepShuffle();
 
     QString currentFilter() const { return m_currentFilter; }
     int verticalScrollPosition() const;
@@ -71,6 +71,7 @@ signals:
     void downloadTracksRequested(const QVector<qint64> &trackIds);
     void addToPlaylistRequested(qint64 trackId, qint64 playlistId);
     void albumFavoriteToggled(const QString &albumId, bool favorite);
+    void artistFavoriteChanged(qint64 artistId, bool favorite);
     void downloadAlbumRequested(const QString &albumId);
 
 protected:
@@ -92,11 +93,10 @@ private:
     QMenu                 *m_shuffleMenu = nullptr;
     QAction               *m_shuffleTopAction = nullptr;
     QAction               *m_shuffleAllAction = nullptr;
-    QNetworkAccessManager *m_nam         = nullptr;
     AlbumQueueHelper      *m_albumQueueHelper = nullptr;
     QString                m_currentArtUrl;
+    QString                m_pendingPortraitUrl;
     QStringList            m_portraitCandidates;
-    int                    m_portraitGeneration = 0;
     QString                m_bioFullText;
     bool                   m_isFaved     = false;
     QSet<qint64>           m_favArtistIds;
@@ -126,9 +126,9 @@ private:
     int              m_pendingScrollRestore = -1;
 
     // Covers
-    QHash<QString, QPixmap> m_coverCache;
     QSet<QString> m_pendingCovers;
     QSet<QString> m_failedCovers;
+    QTimer *m_coverResizeTimer = nullptr;
 
     // Deep shuffle correlation
     quint64 m_deepShuffleRequestId = 0;
@@ -155,6 +155,7 @@ private:
 
     void queueCoverFetch(const QString &url);
     void applyCoverToGrid(const QString &url, const QPixmap &pixmap);
+    void refreshCoverPixmaps();
     void activateAlbumItem(QListWidgetItem *item);
     void onAlbumContextMenu(const QPoint &pos);
     QStringList portraitCandidates(const QJsonObject &artist) const;

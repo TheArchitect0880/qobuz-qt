@@ -24,6 +24,7 @@ QByteArray buildDownloadSettingsJson()
         {QStringLiteral("track_format"), settings.downloadTrackFormat()},
         {QStringLiteral("save_artwork"), settings.downloadSaveArtwork()},
         {QStringLiteral("embed_artwork"), settings.downloadEmbedArtwork()},
+        {QStringLiteral("fetch_lyrics"), settings.downloadFetchLyrics()},
     };
     return QJsonDocument(obj).toJson(QJsonDocument::Compact);
 }
@@ -241,29 +242,59 @@ void QobuzBackend::getGenres()
     qobuz_backend_get_genres(m_backend);
 }
 
-void QobuzBackend::getFeaturedAlbums(const QString &genreIds, const QString &kind, quint32 limit, quint32 offset)
+quint64 QobuzBackend::getFeaturedAlbums(const QString &genreIds, const QString &kind, quint32 limit, quint32 offset)
 {
-    qobuz_backend_get_featured_albums(m_backend, genreIds.toUtf8().constData(), kind.toUtf8().constData(), limit, offset);
+    const quint64 requestId = m_nextRequestId++;
+    qobuz_backend_get_featured_albums(m_backend, genreIds.toUtf8().constData(), kind.toUtf8().constData(), limit, offset, requestId);
+    return requestId;
 }
 
-void QobuzBackend::getFeaturedPlaylists(const QString &genreIds, const QString &kind, quint32 limit, quint32 offset)
+quint64 QobuzBackend::getFeaturedPlaylists(const QString &genreIds, const QString &kind, quint32 limit, quint32 offset)
 {
-    qobuz_backend_get_featured_playlists(m_backend, genreIds.toUtf8().constData(), kind.toUtf8().constData(), limit, offset);
+    const quint64 requestId = m_nextRequestId++;
+    qobuz_backend_get_featured_playlists(m_backend, genreIds.toUtf8().constData(), kind.toUtf8().constData(), limit, offset, requestId);
+    return requestId;
 }
 
-void QobuzBackend::discoverPlaylists(const QString &genreIds, const QString &tags, quint32 limit, quint32 offset)
+quint64 QobuzBackend::discoverPlaylists(const QString &genreIds, const QString &tags, quint32 limit, quint32 offset)
 {
+    const quint64 requestId = m_nextRequestId++;
     qobuz_backend_discover_playlists(
         m_backend,
         genreIds.toUtf8().constData(),
         tags.toUtf8().constData(),
         limit,
-        offset);
+        offset,
+        requestId);
+    return requestId;
 }
 
-void QobuzBackend::searchPlaylists(const QString &query, quint32 limit, quint32 offset)
+quint64 QobuzBackend::searchPlaylists(const QString &query, quint32 limit, quint32 offset)
 {
-    qobuz_backend_search_playlists(m_backend, query.toUtf8().constData(), limit, offset);
+    const quint64 requestId = m_nextRequestId++;
+    qobuz_backend_search_playlists(m_backend, query.toUtf8().constData(), limit, offset, requestId);
+    return requestId;
+}
+
+quint64 QobuzBackend::getAwards(quint32 limit, quint32 offset)
+{
+    const quint64 requestId = m_nextRequestId++;
+    qobuz_backend_get_awards(m_backend, limit, offset, requestId);
+    return requestId;
+}
+
+quint64 QobuzBackend::getAwardAlbums(const QString &awardId, const QString &genreIds,
+                                  quint32 limit, quint32 offset)
+{
+    const quint64 requestId = m_nextRequestId++;
+    qobuz_backend_get_award_albums(
+        m_backend,
+        awardId.toUtf8().constData(),
+        genreIds.toUtf8().constData(),
+        limit,
+        offset,
+        requestId);
+    return requestId;
 }
 
 // ---- favorites ----
@@ -315,6 +346,16 @@ void QobuzBackend::cancelPrefetch()
 void QobuzBackend::createPlaylist(const QString &name)
 {
     qobuz_backend_create_playlist(m_backend, name.toUtf8().constData());
+}
+
+void QobuzBackend::renamePlaylist(qint64 playlistId, const QString &name)
+{
+    qobuz_backend_rename_playlist(m_backend, playlistId, name.toUtf8().constData());
+}
+
+void QobuzBackend::duplicatePlaylist(qint64 playlistId, const QString &newName)
+{
+    qobuz_backend_duplicate_playlist(m_backend, playlistId, newName.toUtf8().constData());
 }
 
 void QobuzBackend::deletePlaylist(qint64 playlistId)
@@ -565,6 +606,23 @@ void QobuzBackend::onEvent(int eventType, const QString &json)
     case EV_PLAYLIST_SEARCH_OK:
         emit playlistSearchLoaded(obj);
         break;
+    case EV_AWARDS_OK:
+        emit awardsLoaded(obj);
+        break;
+    case EV_AWARDS_ERR:
+        emit awardsFailed(obj["error"].toString(), obj["offset"].toInt());
+        break;
+    case EV_AWARD_ALBUMS_OK:
+        emit awardAlbumsLoaded(obj);
+        break;
+    case EV_AWARD_ALBUMS_ERR:
+        emit awardAlbumsFailed(
+            obj["award_id"].toString(),
+            obj["genre_ids"].toString(),
+            obj["offset"].toInt(),
+            obj["error"].toString(),
+            static_cast<quint64>(obj["_request_id"].toDouble()));
+        break;
     case EV_ARTIST_ERR: {
         const quint64 requestId = static_cast<quint64>(obj["_request_id"].toDouble());
         if (requestId == 0 || requestId == m_latestNavRequest)
@@ -593,6 +651,15 @@ void QobuzBackend::onEvent(int eventType, const QString &json)
         break;
     case EV_FAV_ARTISTS_OK:
         emit favArtistsLoaded(obj);
+        break;
+    case EV_FAV_TRACKS_ERR:
+        emit favTracksFailed(obj["error"].toString(), obj["offset"].toInt());
+        break;
+    case EV_FAV_ALBUMS_ERR:
+        emit favAlbumsFailed(obj["error"].toString(), obj["offset"].toInt());
+        break;
+    case EV_FAV_ARTISTS_ERR:
+        emit favArtistsFailed(obj["error"].toString(), obj["offset"].toInt());
         break;
     case EV_PLAYLISTS_OK:
         emit userPlaylistsLoaded(obj);
@@ -630,6 +697,14 @@ void QobuzBackend::onEvent(int eventType, const QString &json)
         break;
     case EV_PLAYLIST_CREATED:
         emit playlistCreated(obj);
+        break;
+    case EV_PLAYLIST_UPDATED:
+        emit playlistUpdated(
+            static_cast<qint64>(obj["playlist_id"].toDouble()),
+            obj["name"].toString());
+        break;
+    case EV_PLAYLIST_DUPLICATED:
+        emit playlistDuplicated(obj);
         break;
     case EV_PLAYLIST_DELETED:
         emit playlistDeleted(obj);

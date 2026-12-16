@@ -23,6 +23,7 @@ namespace List
         explicit Tracks(QobuzBackend *backend, PlayQueue *queue, QWidget *parent = nullptr);
 
         void loadTracks(const QJsonArray &tracks);
+        void appendTracks(const QJsonArray &tracks);
         void loadAlbum(const QJsonObject &album);
         void loadPlaylist(const QJsonObject &playlist);
         void appendPlaylistPage(const QJsonObject &playlist);

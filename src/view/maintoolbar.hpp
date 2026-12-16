@@ -11,8 +11,6 @@
 #include <QToolBar>
 #include <QLabel>
 #include <QAction>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
 #include <QJsonObject>
 #include <QPair>
 #include <QSet>
@@ -71,10 +69,10 @@ private slots:
     void onShuffleToggled(bool checked);
     void onAutoplayToggled(bool checked);
 
-    void fetchAlbumArt(const QString &url);
-    void onAlbumArtReady(QNetworkReply *reply);
-
 private:
+    void setArtworkPixmap(const QPixmap &pixmap);
+    void setArtworkPlaceholder();
+
     QobuzBackend       *m_backend    = nullptr;
     PlayQueue          *m_queue      = nullptr;
     PlaybackController *m_controller = nullptr;
@@ -97,7 +95,6 @@ private:
     QAction         *m_search      = nullptr;
     QAction         *m_transfers   = nullptr;
 
-    QNetworkAccessManager *m_nam = nullptr;
     AlbumQueueHelper      *m_albumQueueHelper = nullptr;
     QString     m_currentArtUrl;
     QJsonObject m_currentTrack;

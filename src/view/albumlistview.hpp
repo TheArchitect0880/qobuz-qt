@@ -1,10 +1,12 @@
 #pragma once
 
 #include "../util/colors.hpp"
+#include "../util/album.hpp"
 
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 #include <QHeaderView>
+#include <QDateTime>
 #include <QFont>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -33,10 +35,14 @@ public:
         header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
         header()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
 
+        setAccessibleName(tr("Albums"));
         connect(this, &QTreeWidget::itemDoubleClicked,
                 this, [this](QTreeWidgetItem *item, int) {
-            const QString id = item->data(1, Qt::UserRole).toString();
-            if (!id.isEmpty()) emit albumSelected(id);
+            activateItem(item);
+        });
+        connect(this, &QTreeWidget::itemActivated,
+                this, [this](QTreeWidgetItem *item, int) {
+            activateItem(item);
         });
     }
 
@@ -69,20 +75,11 @@ public:
         for (const auto &v : albums) {
             const QJsonObject a  = v.toObject();
             const QString id      = a["id"].toString();
-            const QString base    = a["title"].toString();
-            const QString ver     = a["version"].toString().trimmed();
-            const QString title   = ver.isEmpty() ? base : base + QStringLiteral(" (") + ver + QLatin1Char(')');
+            const QString title   = AlbumInfo::displayTitle(a);
 
-            const QJsonValue artistNameVal = a["artist"].toObject()["name"];
-            const QString artist = artistNameVal.isObject()
-                ? artistNameVal.toObject()["display"].toString()
-                : artistNameVal.toString();
-
-            const QString date = a["release_date_original"].toString();
-            const QString year = date.isEmpty()
-                ? a["dates"].toObject()["original"].toString().left(4)
-                : date.left(4);
-            const qint64 artistId = static_cast<qint64>(a["artist"].toObject()["id"].toDouble());
+            const QString artist = AlbumInfo::artistName(a);
+            const QString year = AlbumInfo::year(a);
+            const qint64 artistId = AlbumInfo::artistId(a);
 
             const int tracks  = a["tracks_count"].toInt();
             const bool hiRes  = a["hires_streamable"].toBool()
@@ -101,9 +98,31 @@ public:
             item->setText(4, tracks > 0 ? QString::number(tracks) : QString());
             item->setData(1, Qt::UserRole, id);
             item->setData(2, Qt::UserRole, artistId);
+            item->setToolTip(1, title);
+            if (!artist.isEmpty())
+                item->setToolTip(2, artist);
         }
     }
 
 signals:
     void albumSelected(const QString &albumId);
+
+private:
+    QString m_lastActivatedAlbumId;
+    qint64 m_lastActivatedMs = 0;
+
+    void activateItem(QTreeWidgetItem *item)
+    {
+        if (!item)
+            return;
+        const QString id = item->data(1, Qt::UserRole).toString();
+        if (id.isEmpty())
+            return;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (id == m_lastActivatedAlbumId && now - m_lastActivatedMs < 400)
+            return;
+        m_lastActivatedAlbumId = id;
+        m_lastActivatedMs = now;
+        emit albumSelected(id);
+    }
 };

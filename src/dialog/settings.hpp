@@ -33,6 +33,7 @@ private:
     QCheckBox *m_restrictCharacters = nullptr;
     QCheckBox *m_saveArtwork = nullptr;
     QCheckBox *m_embedArtwork = nullptr;
+    QCheckBox *m_fetchLyrics = nullptr;
     QSpinBox  *m_truncateTo = nullptr;
 
     // Last.fm

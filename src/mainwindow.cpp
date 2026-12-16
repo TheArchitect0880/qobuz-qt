@@ -9,7 +9,11 @@
 #endif
 
 #include <QApplication>
+#include <QAbstractButton>
+#include <QAbstractSpinBox>
+#include <QComboBox>
 #include <QMenuBar>
+#include <QSlider>
 #include <QMenu>
 #include <QAction>
 #include <QShortcut>
@@ -83,7 +87,12 @@ MainWindow::MainWindow(QobuzBackend *backend, QWidget *parent)
     // Space toggles play/pause (skip if typing in a text field)
     auto *playPauseShortcut = new QShortcut(Qt::Key_Space, this);
     connect(playPauseShortcut, &QShortcut::activated, this, [this] {
-        if (qobject_cast<QLineEdit *>(QApplication::focusWidget()))
+        QWidget *focus = QApplication::focusWidget();
+        if (qobject_cast<QLineEdit *>(focus)
+            || qobject_cast<QAbstractSpinBox *>(focus)
+            || qobject_cast<QAbstractButton *>(focus)
+            || qobject_cast<QComboBox *>(focus)
+            || qobject_cast<QSlider *>(focus))
             return;
         m_playbackController->togglePlayPause();
     });
@@ -400,6 +409,9 @@ void MainWindow::connectBackendSignals()
     connect(m_backend, &QobuzBackend::favTracksLoaded,  this, &MainWindow::onFavTracksLoaded);
     connect(m_backend, &QobuzBackend::favAlbumsLoaded,  this, &MainWindow::onFavAlbumsLoaded);
     connect(m_backend, &QobuzBackend::favArtistsLoaded, this, &MainWindow::onFavArtistsLoaded);
+    connect(m_backend, &QobuzBackend::favTracksFailed,  this, &MainWindow::onFavTracksFailed);
+    connect(m_backend, &QobuzBackend::favAlbumsFailed,  this, &MainWindow::onFavAlbumsFailed);
+    connect(m_backend, &QobuzBackend::favArtistsFailed, this, &MainWindow::onFavArtistsFailed);
     connect(m_backend, &QobuzBackend::albumLoaded,      this, &MainWindow::onAlbumLoaded);
     connect(m_backend, &QobuzBackend::artistLoaded,     this, &MainWindow::onArtistLoaded);
     connect(m_backend, &QobuzBackend::artistReleasesLoaded,
@@ -410,6 +422,18 @@ void MainWindow::connectBackendSignals()
             m_content, &MainContent::onDeepShuffleTracks);
     connect(m_backend, &QobuzBackend::playlistLoaded,   this, &MainWindow::onPlaylistLoaded);
     connect(m_backend, &QobuzBackend::playlistCreated,   this, &MainWindow::onPlaylistCreated);
+    connect(m_backend, &QobuzBackend::playlistUpdated, this,
+            [this](qint64 playlistId, const QString &name) {
+        m_library->refresh();
+        m_content->setCurrentPlaylistName(playlistId, name);
+        statusBar()->showMessage(tr("Playlist renamed to '%1'").arg(name), 4000);
+    });
+    connect(m_backend, &QobuzBackend::playlistDuplicated, this,
+            [this](const QJsonObject &playlist) {
+        m_library->refresh();
+        statusBar()->showMessage(
+            tr("Playlist duplicated: %1").arg(playlist["name"].toString()), 4000);
+    });
     connect(m_backend, &QobuzBackend::playlistTrackAdded, this, [this](qint64 playlistId) {
         // Refresh the currently shown playlist if a track was added to it
         if (m_content->tracksList()->playlistId() == playlistId)
@@ -463,7 +487,9 @@ void MainWindow::connectLibrarySignals()
     connect(m_library, &List::Library::openPlaylistDeleted,
             this, [this] {
         const int libraryWidth = currentLibraryDockWidth();
+        m_currentNav = NavEntry{};
         m_content->showWelcome();
+        m_library->setActiveItem(List::Library::ActiveItem::None);
         restoreLibraryDockWidth(libraryWidth);
         statusBar()->showMessage(tr("Playlist deleted"), 3000);
     });
@@ -472,19 +498,22 @@ void MainWindow::connectLibrarySignals()
     connect(m_library, &List::Library::favTracksRequested, this, [this] {
         navigateTo({NavType::FavTracks, {}, 0});
         m_showFavTracksOnLoad = true;
-        m_backend->getFavTracks();
+        m_content->showFavTracksLoading();
+        m_backend->getFavTracks(0, 500);
         statusBar()->showMessage(tr("Loading favorite tracks…"));
     });
     connect(m_library, &List::Library::favAlbumsRequested, this, [this] {
         navigateTo({NavType::FavAlbums, {}, 0});
         m_showFavAlbumsOnLoad = true;
-        m_backend->getFavAlbums();
+        m_content->showFavAlbumsLoading();
+        m_backend->getFavAlbums(0, 100);
         statusBar()->showMessage(tr("Loading favorite albums…"));
     });
     connect(m_library, &List::Library::favArtistsRequested, this, [this] {
         navigateTo({NavType::FavArtists, {}, 0});
         m_showFavArtistsOnLoad = true;
-        m_backend->getFavArtists();
+        m_content->showFavArtistsLoading();
+        m_backend->getFavArtists(0, 100);
         statusBar()->showMessage(tr("Loading favorite artists…"));
     });
     connect(m_library, &List::Library::playlistRequested,
@@ -498,12 +527,29 @@ void MainWindow::connectLibrarySignals()
         m_backend->downloadPlaylist(id, AppSettings::instance().downloadFormat());
         statusBar()->showMessage(tr("Downloading playlist: %1…").arg(name));
     });
+    connect(m_library, &List::Library::playlistRenameRequested,
+            this, [this](qint64 id, const QString &name) {
+        m_backend->renamePlaylist(id, name);
+        statusBar()->showMessage(tr("Renaming playlist…"), 3000);
+    });
+    connect(m_library, &List::Library::playlistDuplicateRequested,
+            this, [this](qint64 id, const QString &name) {
+        m_backend->duplicatePlaylist(id, name);
+        statusBar()->showMessage(tr("Duplicating playlist…"), 3000);
+    });
     connect(m_library, &List::Library::browseGenresRequested, this, [this] {
         navigateTo({NavType::Genres, {}, 0});
         const int libraryWidth = currentLibraryDockWidth();
         m_content->showGenreBrowser();
         restoreLibraryDockWidth(libraryWidth);
         statusBar()->showMessage(tr("Browse Genres"));
+    });
+    connect(m_library, &List::Library::browseAwardsRequested, this, [this] {
+        navigateTo({NavType::Awards, {}, 0});
+        const int libraryWidth = currentLibraryDockWidth();
+        m_content->showAwards();
+        restoreLibraryDockWidth(libraryWidth);
+        statusBar()->showMessage(tr("Awards"));
     });
     connect(m_library, &List::Library::browsePlaylistsRequested, this, [this] {
         navigateTo({NavType::Playlists, {}, 0});
@@ -556,6 +602,48 @@ void MainWindow::connectContentSignals()
     });
     connect(m_content, &MainContent::favTrackRequested,
             this, &MainWindow::setTrackFavorite);
+    connect(m_content, &MainContent::favTracksLoadMoreRequested, this,
+            [this](int offset, int limit) {
+        m_backend->getFavTracks(static_cast<quint32>(offset), static_cast<quint32>(limit));
+        statusBar()->showMessage(tr("Loading more favorite tracks…"));
+    });
+    connect(m_content, &MainContent::favTracksRetryRequested, this,
+            [this](int offset, int limit) {
+        if (offset <= 0) {
+            m_showFavTracksOnLoad = true;
+            m_content->showFavTracksLoading();
+        }
+        m_backend->getFavTracks(static_cast<quint32>(offset), static_cast<quint32>(limit));
+        statusBar()->showMessage(tr("Loading favorite tracks…"));
+    });
+    connect(m_content, &MainContent::favAlbumsLoadMoreRequested, this,
+            [this](int offset, int limit) {
+        m_backend->getFavAlbums(static_cast<quint32>(offset), static_cast<quint32>(limit));
+        statusBar()->showMessage(tr("Loading more favorite albums…"));
+    });
+    connect(m_content, &MainContent::favAlbumsRetryRequested, this,
+            [this](int offset, int limit) {
+        if (offset <= 0) {
+            m_showFavAlbumsOnLoad = true;
+            m_content->showFavAlbumsLoading();
+        }
+        m_backend->getFavAlbums(static_cast<quint32>(offset), static_cast<quint32>(limit));
+        statusBar()->showMessage(tr("Loading favorite albums…"));
+    });
+    connect(m_content, &MainContent::favArtistsLoadMoreRequested, this,
+            [this](int offset, int limit) {
+        m_backend->getFavArtists(static_cast<quint32>(offset), static_cast<quint32>(limit));
+        statusBar()->showMessage(tr("Loading more favorite artists…"));
+    });
+    connect(m_content, &MainContent::favArtistsRetryRequested, this,
+            [this](int offset, int limit) {
+        if (offset <= 0) {
+            m_showFavArtistsOnLoad = true;
+            m_content->showFavArtistsLoading();
+        }
+        m_backend->getFavArtists(static_cast<quint32>(offset), static_cast<quint32>(limit));
+        statusBar()->showMessage(tr("Loading favorite artists…"));
+    });
 
     // ---- Search panel ----
     connect(m_sidePanel, &SidePanel::View::albumSelected,
@@ -574,6 +662,20 @@ void MainWindow::connectContentSignals()
     connect(m_sidePanel, &SidePanel::View::favAlbumRequested,
             this, [this](const QString &albumId) {
         setAlbumFavorite(albumId, true);
+    });
+    connect(m_sidePanel, &SidePanel::View::unfavAlbumRequested,
+            this, [this](const QString &albumId) {
+        setAlbumFavorite(albumId, false);
+    });
+    connect(m_sidePanel, &SidePanel::View::downloadTrackRequested,
+            this, [this](qint64 trackId) {
+        m_backend->downloadTrack(trackId, AppSettings::instance().downloadFormat());
+        statusBar()->showMessage(tr("Downloading track…"));
+    });
+    connect(m_sidePanel, &SidePanel::View::downloadAlbumRequested,
+            this, [this](const QString &albumId) {
+        m_backend->downloadAlbum(albumId, AppSettings::instance().downloadFormat());
+        statusBar()->showMessage(tr("Downloading album…"));
     });
 
     // ---- Album / artist navigation from content views ----
@@ -608,6 +710,33 @@ void MainWindow::connectContentSignals()
     });
     connect(m_content, &MainContent::playTrackRequested,
             this, &MainWindow::onPlayTrackRequested);
+    connect(m_content, &MainContent::awardRequested, this,
+            [this](const QString &awardId, const QString &awardName,
+                   const QString &publication) {
+        NavEntry entry{NavType::Awards, awardId, 0};
+        entry.awardName = awardName;
+        entry.awardPublication = publication;
+        navigateTo(entry);
+        const int libraryWidth = currentLibraryDockWidth();
+        m_content->showAwards(awardId, awardName, publication);
+        restoreLibraryDockWidth(libraryWidth);
+        statusBar()->showMessage(awardName.isEmpty()
+            ? tr("Awards") : tr("Award: %1").arg(awardName));
+    });
+    connect(m_content->artistView(), &ArtistView::artistFavoriteChanged,
+            this, [this](qint64 artistId, bool favorite) {
+        const bool wasFav = m_favArtistIds.contains(artistId);
+        if (favorite && !wasFav) {
+            m_favArtistIds.insert(artistId);
+            ++m_favArtistTotal;
+        } else if (!favorite && wasFav) {
+            m_favArtistIds.remove(artistId);
+            if (m_favArtistTotal > 0)
+                --m_favArtistTotal;
+        }
+        m_content->setFavArtistIds(m_favArtistIds);
+        m_library->setFavArtistCount(m_favArtistTotal);
+    });
 
     // ---- Now-playing context dock ----
     connect(m_contextView, &Context::View::albumRequested,
@@ -620,6 +749,8 @@ void MainWindow::connectContentSignals()
             this, [this](qint64 trackId) { setTrackFavorite(trackId, false); });
 
     // ---- Queue panel ----
+    connect(m_playbackController, &PlaybackController::playbackRequested,
+            m_content, &MainContent::cancelPendingDeepShuffle);
     connect(m_queuePanel, &QueuePanel::playEntryRequested,
             m_playbackController, &PlaybackController::playEntry);
     connect(m_queuePanel, &QueuePanel::addToPlaylistRequested,
@@ -799,9 +930,9 @@ void MainWindow::continueRestoredSession()
     else
         m_library->refresh();
 
-    m_backend->getFavTracks();
-    m_backend->getFavAlbums();
-    m_backend->getFavArtists();
+    m_backend->getFavTracks(0, 500);
+    m_backend->getFavAlbums(0, 100);
+    m_backend->getFavArtists(0, 100);
 
     const QString name = AppSettings::instance().displayName();
     statusBar()->showMessage(tr("Signed in as %1").arg(
@@ -812,6 +943,10 @@ void MainWindow::handleAuthRefreshSuccess(const QString &token,
                                           const QString &refreshToken,
                                           qint64 expiresAt)
 {
+    // A refresh can finish after sign-out or session expiry and its queued
+    // event must never write credentials back into the keyring.
+    if (!m_signedIn && !m_restoringSessionRefresh)
+        return;
     if (m_rememberLogin)
         persistStoredAuth(token, refreshToken, expiresAt);
 
@@ -912,6 +1047,9 @@ void MainWindow::clearUserData()
     m_favTrackIds.clear();
     m_favAlbumIds.clear();
     m_favArtistIds.clear();
+    m_favTrackTotal = 0;
+    m_favAlbumTotal = 0;
+    m_favArtistTotal = 0;
     m_toolBar->setFavTrackIds({});
     m_queuePanel->setFavTrackIds({});
     m_contextView->setFavTrackIds({});
@@ -920,6 +1058,7 @@ void MainWindow::clearUserData()
     m_content->artistView()->setFavTrackIds({});
     m_content->artistView()->setPlayingTrackId(0);
     m_sidePanel->searchTab()->setFavTrackIds({});
+    m_sidePanel->searchTab()->setFavAlbumIds({});
     m_sidePanel->searchTab()->clearResults();
     m_content->setFavAlbumIds({});
     m_content->setFavArtistIds({});
@@ -1042,9 +1181,9 @@ void MainWindow::onLoginSuccess(const QString &token, const QString &refreshToke
     statusBar()->showMessage(tr("Signed in as %1").arg(
         displayName.isEmpty() ? email : displayName));
     m_library->refresh();
-    m_backend->getFavTracks();
-    m_backend->getFavAlbums();
-    m_backend->getFavArtists();
+    m_backend->getFavTracks(0, 500);
+    m_backend->getFavAlbums(0, 100);
+    m_backend->getFavArtists(0, 100);
 }
 
 void MainWindow::onLoginError(const QString &error)
@@ -1090,12 +1229,24 @@ void MainWindow::onTrackChanged(const QJsonObject &track)
 
 void MainWindow::onFavTracksLoaded(const QJsonObject &result)
 {
-    // Always cache fav IDs (needed by context menus across the app)
-    m_favTrackIds.clear();
-    const QJsonArray items = result["items"].toArray();
-    for (const QJsonValue &v : items) {
-        const qint64 id = static_cast<qint64>(v.toObject()["id"].toDouble());
-        if (id > 0) m_favTrackIds.insert(id);
+    const int offset = result["offset"].toInt(0);
+    const QJsonArray allTrackIds = result["favorite_ids"].toArray();
+    if (!allTrackIds.isEmpty()) {
+        m_favTrackIds.clear();
+        for (const QJsonValue &v : allTrackIds) {
+            const qint64 id = v.isString()
+                ? v.toString().toLongLong()
+                : static_cast<qint64>(v.toDouble());
+            if (id > 0) m_favTrackIds.insert(id);
+        }
+    } else {
+        if (offset <= 0)
+            m_favTrackIds.clear();
+        const QJsonArray items = result["items"].toArray();
+        for (const QJsonValue &v : items) {
+            const qint64 id = static_cast<qint64>(v.toObject()["id"].toDouble());
+            if (id > 0) m_favTrackIds.insert(id);
+        }
     }
     m_content->tracksList()->setFavTrackIds(m_favTrackIds);
     m_content->artistView()->setFavTrackIds(m_favTrackIds);
@@ -1103,73 +1254,170 @@ void MainWindow::onFavTracksLoaded(const QJsonObject &result)
     m_queuePanel->setFavTrackIds(m_favTrackIds);
     m_contextView->setFavTrackIds(m_favTrackIds);
     m_sidePanel->searchTab()->setFavTrackIds(m_favTrackIds);
+    m_favTrackTotal = result["total"].toInt(m_favTrackIds.size());
+    m_library->setFavTrackCount(m_favTrackTotal);
 
-    // Only navigate to the fav tracks page if the user explicitly requested it
-    if (m_showFavTracksOnLoad) {
+    const bool explicitLoad = m_showFavTracksOnLoad;
+    if (explicitLoad)
         m_showFavTracksOnLoad = false;
+    if (explicitLoad
+        || (m_currentNav.type == NavType::FavTracks && offset > 0)) {
         const int libraryWidth = currentLibraryDockWidth();
         m_content->showFavTracks(result);
         restoreLibraryDockWidth(libraryWidth);
-        const qint64 restoreTrackId = m_pendingRestoreTrackId;
-        const int restoreScroll = m_pendingRestoreScroll;
-        m_pendingRestoreTrackId = 0;
-        m_pendingRestoreScroll = 0;
-        if (restoreTrackId > 0 || restoreScroll > 0) {
-            QTimer::singleShot(0, this, [this, restoreTrackId, restoreScroll] {
-                m_content->tracksList()->restoreViewState(restoreTrackId, restoreScroll);
-            });
+        if (explicitLoad) {
+            const qint64 restoreTrackId = m_pendingRestoreTrackId;
+            const int restoreScroll = m_pendingRestoreScroll;
+            m_pendingRestoreTrackId = 0;
+            m_pendingRestoreScroll = 0;
+            if (restoreTrackId > 0 || restoreScroll > 0) {
+                QTimer::singleShot(0, this, [this, restoreTrackId, restoreScroll] {
+                    m_content->tracksList()->restoreViewState(restoreTrackId, restoreScroll);
+                });
+            }
+            statusBar()->showMessage(
+                tr("%1 favorite tracks").arg(m_favTrackTotal), 4000);
         }
-        statusBar()->showMessage(
-            tr("%1 favorite tracks").arg(result["total"].toInt()), 4000);
+    }
+}
+
+void MainWindow::onFavTracksFailed(const QString &error, int offset)
+{
+    if (m_showFavTracksOnLoad) {
+        m_showFavTracksOnLoad = false;
+        const int libraryWidth = currentLibraryDockWidth();
+        m_content->showFavTracksError(error);
+        restoreLibraryDockWidth(libraryWidth);
+        return;
+    }
+    if (m_currentNav.type != NavType::FavTracks)
+        return;
+    if (offset > 0) {
+        m_content->onFavTracksLoadMoreFailed(error);
+        statusBar()->showMessage(tr("Couldn't load more favorite tracks"), 5000);
+    } else {
+        m_content->showFavTracksError(error);
     }
 }
 
 void MainWindow::onFavAlbumsLoaded(const QJsonObject &result)
 {
-    // Always cache fav album IDs (needed by the album page fav button)
-    m_favAlbumIds.clear();
-    const QJsonArray items = result["items"].toArray();
-    for (const QJsonValue &v : items) {
-        const QJsonObject album = v.toObject();
-        QString id = album["id"].toString();
-        if (id.isEmpty() && album["id"].isDouble())
-            id = QString::number(static_cast<qint64>(album["id"].toDouble()));
-        if (!id.isEmpty())
-            m_favAlbumIds.insert(id);
+    const int offset = result["offset"].toInt(0);
+    const QJsonArray allAlbumIds = result["favorite_ids"].toArray();
+    if (!allAlbumIds.isEmpty()) {
+        m_favAlbumIds.clear();
+        for (const QJsonValue &v : allAlbumIds) {
+            const QString id = v.isString()
+                ? v.toString()
+                : QString::number(static_cast<qint64>(v.toDouble()));
+            if (!id.isEmpty())
+                m_favAlbumIds.insert(id);
+        }
+    } else {
+        if (offset <= 0)
+            m_favAlbumIds.clear();
+        const QJsonArray items = result["items"].toArray();
+        for (const QJsonValue &v : items) {
+            const QJsonObject album = v.toObject();
+            QString id = album["id"].toString();
+            if (id.isEmpty() && album["id"].isDouble())
+                id = QString::number(static_cast<qint64>(album["id"].toDouble()));
+            if (!id.isEmpty())
+                m_favAlbumIds.insert(id);
+        }
     }
     m_content->setFavAlbumIds(m_favAlbumIds);
+    m_sidePanel->searchTab()->setFavAlbumIds(m_favAlbumIds);
+    m_favAlbumTotal = result["total"].toInt(m_favAlbumIds.size());
+    m_library->setFavAlbumCount(m_favAlbumTotal);
 
-    // Only navigate to the fav albums page if the user explicitly requested it
-    if (m_showFavAlbumsOnLoad) {
+    const bool explicitLoad = m_showFavAlbumsOnLoad;
+    if (explicitLoad)
         m_showFavAlbumsOnLoad = false;
+    if (explicitLoad
+        || (m_currentNav.type == NavType::FavAlbums && offset > 0)) {
         const int libraryWidth = currentLibraryDockWidth();
         m_content->showFavAlbums(result);
         restoreLibraryDockWidth(libraryWidth);
-        statusBar()->showMessage(
-            tr("%1 favorite albums").arg(result["total"].toInt()), 4000);
+        if (explicitLoad) {
+            statusBar()->showMessage(
+                tr("%1 favorite albums").arg(m_favAlbumTotal), 4000);
+        }
     }
+}
+
+void MainWindow::onFavAlbumsFailed(const QString &error, int offset)
+{
+    if (m_showFavAlbumsOnLoad) {
+        m_showFavAlbumsOnLoad = false;
+        const int libraryWidth = currentLibraryDockWidth();
+        m_content->showFavAlbumsError(error);
+        restoreLibraryDockWidth(libraryWidth);
+        return;
+    }
+    if (m_currentNav.type != NavType::FavAlbums)
+        return;
+    if (offset > 0)
+        m_content->setFavAlbumsLoadMoreError(error);
+    else
+        m_content->showFavAlbumsError(error);
 }
 
 void MainWindow::onFavArtistsLoaded(const QJsonObject &result)
 {
-    // Always cache fav artist IDs (needed by the artist page fav button)
-    m_favArtistIds.clear();
-    const QJsonArray items = result["items"].toArray();
-    for (const QJsonValue &v : items) {
-        const qint64 id = static_cast<qint64>(v.toObject()["id"].toDouble());
-        if (id > 0) m_favArtistIds.insert(id);
+    const int offset = result["offset"].toInt(0);
+    const QJsonArray allArtistIds = result["favorite_ids"].toArray();
+    if (!allArtistIds.isEmpty()) {
+        m_favArtistIds.clear();
+        for (const QJsonValue &v : allArtistIds) {
+            const qint64 id = v.isString()
+                ? v.toString().toLongLong()
+                : static_cast<qint64>(v.toDouble());
+            if (id > 0) m_favArtistIds.insert(id);
+        }
+    } else {
+        if (offset <= 0)
+            m_favArtistIds.clear();
+        const QJsonArray items = result["items"].toArray();
+        for (const QJsonValue &v : items) {
+            const qint64 id = static_cast<qint64>(v.toObject()["id"].toDouble());
+            if (id > 0) m_favArtistIds.insert(id);
+        }
     }
     m_content->setFavArtistIds(m_favArtistIds);
+    m_favArtistTotal = result["total"].toInt(m_favArtistIds.size());
+    m_library->setFavArtistCount(m_favArtistTotal);
 
-    // Only navigate to the fav artists page if the user explicitly requested it
-    if (m_showFavArtistsOnLoad) {
+    const bool explicitLoad = m_showFavArtistsOnLoad;
+    if (explicitLoad)
         m_showFavArtistsOnLoad = false;
+    if (explicitLoad
+        || (m_currentNav.type == NavType::FavArtists && offset > 0)) {
         const int libraryWidth = currentLibraryDockWidth();
         m_content->showFavArtists(result);
         restoreLibraryDockWidth(libraryWidth);
-        statusBar()->showMessage(
-            tr("%1 favorite artists").arg(result["total"].toInt()), 4000);
+        if (explicitLoad) {
+            statusBar()->showMessage(
+                tr("%1 favorite artists").arg(m_favArtistTotal), 4000);
+        }
     }
+}
+
+void MainWindow::onFavArtistsFailed(const QString &error, int offset)
+{
+    if (m_showFavArtistsOnLoad) {
+        m_showFavArtistsOnLoad = false;
+        const int libraryWidth = currentLibraryDockWidth();
+        m_content->showFavArtistsError(error);
+        restoreLibraryDockWidth(libraryWidth);
+        return;
+    }
+    if (m_currentNav.type != NavType::FavArtists)
+        return;
+    if (offset > 0)
+        m_content->setFavArtistsLoadMoreError(error);
+    else
+        m_content->showFavArtistsError(error);
 }
 
 void MainWindow::onAlbumLoaded(const QJsonObject &album)
@@ -1347,6 +1595,7 @@ void MainWindow::navigateTo(NavEntry entry)
 {
     // Any in-flight album/artist/playlist load is stale once we navigate.
     m_backend->invalidatePendingNavigation();
+    m_content->cancelPendingDeepShuffle();
 
     const bool same = m_currentNav.type == entry.type
         && m_currentNav.id == entry.id
@@ -1366,6 +1615,7 @@ void MainWindow::navigateTo(NavEntry entry)
     if (entry.type != NavType::FavAlbums) m_showFavAlbumsOnLoad = false;
     if (entry.type != NavType::FavArtists) m_showFavArtistsOnLoad = false;
     updateNavigationActions();
+    updateLibraryActiveItem();
 }
 
 void MainWindow::updateNavigationActions()
@@ -1374,6 +1624,39 @@ void MainWindow::updateNavigationActions()
         return;
     m_toolBar->setBackEnabled(!m_navHistory.isEmpty());
     m_toolBar->setForwardEnabled(!m_forwardHistory.isEmpty());
+}
+
+void MainWindow::updateLibraryActiveItem()
+{
+    if (!m_library)
+        return;
+    using Active = List::Library::ActiveItem;
+    switch (m_currentNav.type) {
+    case NavType::FavTracks:
+        m_library->setActiveItem(Active::FavTracks);
+        break;
+    case NavType::FavAlbums:
+        m_library->setActiveItem(Active::FavAlbums);
+        break;
+    case NavType::FavArtists:
+        m_library->setActiveItem(Active::FavArtists);
+        break;
+    case NavType::Playlist:
+        m_library->setActiveItem(Active::Playlist, m_currentNav.numericId);
+        break;
+    case NavType::Genres:
+        m_library->setActiveItem(Active::BrowseGenres);
+        break;
+    case NavType::Awards:
+        m_library->setActiveItem(Active::BrowseAwards);
+        break;
+    case NavType::Playlists:
+        m_library->setActiveItem(Active::BrowsePlaylists);
+        break;
+    default:
+        m_library->setActiveItem(Active::None);
+        break;
+    }
 }
 
 void MainWindow::goBack()
@@ -1387,6 +1670,7 @@ void MainWindow::goBack()
     m_backend->invalidatePendingNavigation();
     m_currentNav = entry;
     updateNavigationActions();
+    updateLibraryActiveItem();
     restoreNav(entry);
 }
 
@@ -1401,11 +1685,13 @@ void MainWindow::goForward()
     m_backend->invalidatePendingNavigation();
     m_currentNav = entry;
     updateNavigationActions();
+    updateLibraryActiveItem();
     restoreNav(entry);
 }
 
 void MainWindow::restoreNav(const NavEntry &entry)
 {
+    m_content->cancelPendingDeepShuffle();
     m_showFavTracksOnLoad = false;
     m_showFavAlbumsOnLoad = false;
     m_showFavArtistsOnLoad = false;
@@ -1437,23 +1723,32 @@ void MainWindow::restoreNav(const NavEntry &entry)
         break;
     case NavType::FavTracks:
         m_showFavTracksOnLoad = true;
-        m_backend->getFavTracks();
+        m_content->showFavTracksLoading();
+        m_backend->getFavTracks(0, 500);
         statusBar()->showMessage(tr("Loading favorite tracks…"));
         break;
     case NavType::FavAlbums:
         m_showFavAlbumsOnLoad = true;
-        m_backend->getFavAlbums();
+        m_content->showFavAlbumsLoading();
+        m_backend->getFavAlbums(0, 100);
         statusBar()->showMessage(tr("Loading favorite albums…"));
         break;
     case NavType::FavArtists:
         m_showFavArtistsOnLoad = true;
-        m_backend->getFavArtists();
+        m_content->showFavArtistsLoading();
+        m_backend->getFavArtists(0, 100);
         statusBar()->showMessage(tr("Loading favorite artists…"));
         break;
     case NavType::Genres:
         m_content->showGenreBrowser();
         restoreLibraryDockWidth(libraryWidth);
         statusBar()->showMessage(tr("Browse Genres"));
+        break;
+    case NavType::Awards:
+        m_content->showAwards(entry.id, entry.awardName, entry.awardPublication);
+        restoreLibraryDockWidth(libraryWidth);
+        statusBar()->showMessage(entry.awardName.isEmpty()
+            ? tr("Awards") : tr("Award: %1").arg(entry.awardName));
         break;
     case NavType::Playlists:
         m_content->showPlaylistBrowser();
@@ -1467,9 +1762,13 @@ void MainWindow::setTrackFavorite(qint64 trackId, bool favorite)
 {
     if (trackId <= 0)
         return;
+    const bool wasFav = m_favTrackIds.contains(trackId);
     if (favorite) {
         m_backend->addFavTrack(trackId);
-        m_favTrackIds.insert(trackId);
+        if (!wasFav) {
+            ++m_favTrackTotal;
+            m_favTrackIds.insert(trackId);
+        }
         m_toolBar->addFavTrackId(trackId);
         m_queuePanel->addFavTrackId(trackId);
         m_contextView->addFavTrackId(trackId);
@@ -1478,7 +1777,11 @@ void MainWindow::setTrackFavorite(qint64 trackId, bool favorite)
         statusBar()->showMessage(tr("Added track to favorites"), 3000);
     } else {
         m_backend->removeFavTrack(trackId);
-        m_favTrackIds.remove(trackId);
+        if (wasFav) {
+            m_favTrackIds.remove(trackId);
+            if (m_favTrackTotal > 0)
+                --m_favTrackTotal;
+        }
         m_toolBar->removeFavTrackId(trackId);
         m_queuePanel->removeFavTrackId(trackId);
         m_contextView->removeFavTrackId(trackId);
@@ -1487,22 +1790,33 @@ void MainWindow::setTrackFavorite(qint64 trackId, bool favorite)
         statusBar()->showMessage(tr("Removed track from favorites"), 3000);
     }
     m_sidePanel->searchTab()->setFavTrackIds(m_favTrackIds);
+    m_library->setFavTrackCount(m_favTrackTotal);
 }
 
 void MainWindow::setAlbumFavorite(const QString &albumId, bool favorite)
 {
     if (albumId.isEmpty())
         return;
+    const bool wasFav = m_favAlbumIds.contains(albumId);
     if (favorite) {
         m_backend->addFavAlbum(albumId);
-        m_favAlbumIds.insert(albumId);
+        if (!wasFav) {
+            m_favAlbumIds.insert(albumId);
+            ++m_favAlbumTotal;
+        }
         statusBar()->showMessage(tr("Added album to favorites"), 3000);
     } else {
         m_backend->removeFavAlbum(albumId);
-        m_favAlbumIds.remove(albumId);
+        if (wasFav) {
+            m_favAlbumIds.remove(albumId);
+            if (m_favAlbumTotal > 0)
+                --m_favAlbumTotal;
+        }
         statusBar()->showMessage(tr("Removed album from favorites"), 3000);
     }
     m_content->setFavAlbumIds(m_favAlbumIds);
+    m_sidePanel->searchTab()->setFavAlbumIds(m_favAlbumIds);
+    m_library->setFavAlbumCount(m_favAlbumTotal);
 }
 
 void MainWindow::onDownloadStarted(const QJsonObject &info)

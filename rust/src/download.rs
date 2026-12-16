@@ -1,12 +1,15 @@
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, OnceLock,
+};
 use std::time::Duration;
 
 use aes::Aes128;
 use anyhow::{Context, Result};
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
-use id3::{frame::{Comment, Picture, PictureType}, TagLike, Version};
+use id3::{frame::{Comment, ExtendedText, Lyrics as Id3Lyrics, Picture, PictureType}, TagLike, Version};
 use metaflac::block::PictureType as FlacPictureType;
 use serde::{Deserialize, Serialize};
 use tokio::fs;
@@ -17,6 +20,39 @@ use crate::api::{AlbumDto, Format, GenreDto, TrackDto, TrackFileUrlDto};
 const DEFAULT_FOLDER_FORMAT: &str = "{albumartist} - {title} ({year}) [{container}] [{bit_depth}B-{sampling_rate}kHz]";
 const DEFAULT_TRACK_FORMAT: &str = "{tracknumber:02}. {artist} - {title}{explicit}";
 pub const CANCELLED_ERROR: &str = "download cancelled";
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .expect("failed to build reqwest client")
+    })
+}
+
+fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Unique sibling path so two transfers writing the same destination cannot
+/// truncate each other's partial file.
+fn temp_download_path(output: &Path) -> PathBuf {
+    let file_name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("download");
+    let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    output.with_file_name(format!(
+        ".{}.{}.{}.part",
+        file_name,
+        std::process::id(),
+        sequence
+    ))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadSettings {
@@ -32,6 +68,12 @@ pub struct DownloadSettings {
     pub track_format: String,
     pub save_artwork: bool,
     pub embed_artwork: bool,
+    #[serde(default = "default_true")]
+    pub fetch_lyrics: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for DownloadSettings {
@@ -52,6 +94,7 @@ impl Default for DownloadSettings {
             track_format: DEFAULT_TRACK_FORMAT.to_string(),
             save_artwork: true,
             embed_artwork: true,
+            fetch_lyrics: true,
         }
     }
 }
@@ -97,10 +140,25 @@ pub struct TagMetadata {
     pub track_total: i32,
     pub disc_number: i32,
     pub disc_total: i32,
-    pub year: String,
+    pub date: String,
     pub genre: Option<String>,
     pub composer: Option<String>,
     pub comment: Option<String>,
+    pub description: Option<String>,
+    pub lyrics: Option<String>,
+    pub copyright: Option<String>,
+    pub isrc: Option<String>,
+    pub label: Option<String>,
+    pub barcode: Option<String>,
+    pub work: Option<String>,
+    pub replaygain_track_gain: Option<String>,
+    pub replaygain_album_gain: Option<String>,
+    pub replaygain_track_peak: Option<String>,
+    pub replaygain_album_peak: Option<String>,
+    pub source_platform: String,
+    pub source_track_id: String,
+    pub source_album_id: Option<String>,
+    pub source_artist_id: Option<String>,
 }
 
 pub fn build_audio_profile(url: &TrackFileUrlDto, album: Option<&AlbumDto>, format: Format) -> AudioProfile {
@@ -129,6 +187,35 @@ pub fn build_audio_profile(url: &TrackFileUrlDto, album: Option<&AlbumDto>, form
     }
 }
 
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn format_replaygain_gain(value: f64) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+    Some(format!("{} dB", value))
+}
+
+fn format_replaygain_peak(value: f64) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+fn normalize_copyright(input: &str) -> String {
+    input
+        .replace("(c)", "©")
+        .replace("(C)", "©")
+        .replace("(p)", "℗")
+        .replace("(P)", "℗")
+}
+
 pub fn build_tag_metadata(
     settings: &DownloadSettings,
     track: &TrackDto,
@@ -137,21 +224,24 @@ pub fn build_tag_metadata(
     track_total: i32,
     playlist_name: Option<&str>,
     playlist_position: Option<usize>,
+    lyrics: Option<&str>,
 ) -> TagMetadata {
+    let album_meta = track.album.as_ref();
     let artist = track
         .performer
         .as_ref()
         .and_then(|a| a.name.as_deref())
+        .filter(|name| !name.trim().is_empty())
         .unwrap_or("Unknown")
         .to_string();
-    let track_album = track.album.as_ref();
-    let mut album = track_album
+    let mut album = album_meta
         .and_then(|a| a.title.as_deref())
         .unwrap_or("Unknown")
         .to_string();
-    let mut album_artist = track_album
+    let mut album_artist = album_meta
         .and_then(|a| a.artist.as_ref())
         .and_then(|a| a.name.as_deref())
+        .filter(|name| !name.trim().is_empty())
         .unwrap_or(artist.as_str())
         .to_string();
 
@@ -164,6 +254,72 @@ pub fn build_tag_metadata(
         .filter(|_| settings.renumber_playlist_tracks)
         .map(|p| p as i32)
         .unwrap_or_else(|| track.track_number.unwrap_or(0));
+    let omit_disc_tags = playlist_position.is_some() && settings.renumber_playlist_tracks;
+    let (disc_number, disc_total) = if omit_disc_tags {
+        (0, 0)
+    } else {
+        (
+            track.media_number.unwrap_or(1).max(1),
+            album_disc_total.max(1),
+        )
+    };
+
+    let date = non_empty(track.release_date_original.as_deref())
+        .or_else(|| non_empty(album_meta.and_then(|a| a.release_date_original.as_deref())))
+        .unwrap_or_default();
+    let composer = non_empty(
+        track
+            .composer
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
+    )
+    .or_else(|| {
+        non_empty(
+            album_meta
+                .and_then(|a| a.composer.as_ref())
+                .and_then(|c| c.name.as_deref()),
+        )
+    });
+    let description = non_empty(track.description.as_deref())
+        .or_else(|| non_empty(album_meta.and_then(|a| a.description.as_deref())));
+    let copyright = non_empty(track.copyright.as_deref())
+        .or_else(|| non_empty(album_meta.and_then(|a| a.copyright.as_deref())))
+        .map(|value| normalize_copyright(&value));
+    let isrc = non_empty(track.isrc.as_deref());
+    let label = non_empty(
+        album_meta
+            .and_then(|a| a.label.as_ref())
+            .and_then(|label| label.name.as_deref()),
+    );
+    let barcode = non_empty(album_meta.and_then(|a| a.upc.as_deref()));
+    let work = non_empty(track.work.as_deref());
+    let lyrics = non_empty(lyrics);
+
+    let audio_info = track.audio_info.as_ref();
+    let replaygain_track_gain = audio_info
+        .and_then(|info| info.replaygain_track_gain)
+        .and_then(format_replaygain_gain);
+    let replaygain_track_peak = audio_info
+        .and_then(|info| info.replaygain_track_peak)
+        .and_then(format_replaygain_peak);
+    let replaygain_album_gain = album_meta
+        .and_then(|album| album.replaygain_album_gain)
+        .and_then(format_replaygain_gain);
+    let replaygain_album_peak = album_meta
+        .and_then(|album| album.replaygain_album_peak)
+        .and_then(format_replaygain_peak);
+
+    let source_album_id = non_empty(album_meta.and_then(|a| a.id.as_deref()));
+    let source_artist_id = track
+        .performer
+        .as_ref()
+        .and_then(|a| a.id)
+        .or_else(|| {
+            album_meta
+                .and_then(|a| a.artist.as_ref())
+                .and_then(|a| a.id)
+        })
+        .map(|id| id.to_string());
 
     TagMetadata {
         title: title.to_string(),
@@ -172,19 +328,27 @@ pub fn build_tag_metadata(
         album_artist,
         track_number,
         track_total,
-        disc_number: track.media_number.unwrap_or(1).max(1),
-        disc_total: album_disc_total.max(1),
-        year: track_album
-            .and_then(|a| a.release_date_original.as_deref())
-            .map(year_from_date)
-            .unwrap_or_else(|| "Unknown".to_string()),
-        genre: track_album.and_then(|a| genre_name(a.genre.as_ref())),
-        composer: track
-            .composer
-            .as_ref()
-            .and_then(|c| c.name.as_deref())
-            .map(ToOwned::to_owned),
+        disc_number,
+        disc_total,
+        date,
+        genre: album_meta.and_then(|a| genre_name(a.genre.as_ref())),
+        composer,
         comment: Some("Downloaded with qobuz-qt".to_string()),
+        description,
+        lyrics,
+        copyright,
+        isrc,
+        label,
+        barcode,
+        work,
+        replaygain_track_gain,
+        replaygain_album_gain,
+        replaygain_track_peak,
+        replaygain_album_peak,
+        source_platform: "QOBUZ".to_string(),
+        source_track_id: track.id.to_string(),
+        source_album_id,
+        source_artist_id,
     }
 }
 
@@ -351,27 +515,46 @@ pub fn file_extension(url: &TrackFileUrlDto, format: Format) -> String {
     }
 }
 
-pub async fn download_to_file<F>(url: &str, output: &Path, cancel: Option<&Arc<AtomicBool>>, mut on_progress: F) -> Result<()>
+pub async fn download_to_file<F>(
+    url: &str,
+    output: &Path,
+    cancel: Option<&Arc<AtomicBool>>,
+    mut on_progress: F,
+) -> Result<()>
 where
     F: FnMut(u64, Option<u64>),
 {
-    let first = download_to_file_once(url, output, cancel, &mut on_progress).await;
-    if first.is_ok() {
-        return first;
+    if is_cancelled(cancel) {
+        anyhow::bail!(CANCELLED_ERROR);
     }
-    eprintln!(
-        "[download] retrying direct download after error: {}",
-        first.unwrap_err()
-    );
+    let first = download_to_file_once(url, output, cancel, &mut on_progress).await;
+    match first {
+        Ok(()) => return Ok(()),
+        Err(err) if is_cancelled(cancel) || err.to_string().contains(CANCELLED_ERROR) => {
+            return Err(err);
+        }
+        Err(err) => {
+            eprintln!(
+                "[download] retrying direct download after error: {err}"
+            );
+        }
+    }
     download_to_file_once(url, output, cancel, &mut on_progress).await
 }
 
-async fn download_to_file_once<F>(url: &str, output: &Path, cancel: Option<&Arc<AtomicBool>>, on_progress: &mut F) -> Result<()>
+async fn download_to_file_once<F>(
+    url: &str,
+    output: &Path,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_progress: &mut F,
+) -> Result<()>
 where
     F: FnMut(u64, Option<u64>),
 {
-    let client = reqwest::Client::new();
-    let mut response = client
+    if is_cancelled(cancel) {
+        anyhow::bail!(CANCELLED_ERROR);
+    }
+    let mut response = http_client()
         .get(url)
         .send()
         .await
@@ -386,34 +569,37 @@ where
         fs::create_dir_all(parent).await?;
     }
 
-    let file_name = output
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("download");
-    let tmp_path = output.with_file_name(format!("{}.part", file_name));
-    if fs::try_exists(&tmp_path).await.unwrap_or(false) {
-        let _ = fs::remove_file(&tmp_path).await;
-    }
-
-    let mut file = fs::File::create(&tmp_path).await?;
-    let mut downloaded = 0u64;
-    while let Some(chunk) = response.chunk().await? {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path).await;
+    let tmp_path = temp_download_path(output);
+    let transfer = async {
+        let mut file = fs::File::create(&tmp_path).await?;
+        let mut downloaded = 0u64;
+        while let Some(chunk) = response.chunk().await? {
+            if is_cancelled(cancel) {
+                anyhow::bail!(CANCELLED_ERROR);
+            }
+            file.write_all(&chunk).await?;
+            downloaded += chunk.len() as u64;
+            on_progress(downloaded, total);
+        }
+        if is_cancelled(cancel) {
             anyhow::bail!(CANCELLED_ERROR);
         }
-        file.write_all(&chunk).await?;
-        downloaded += chunk.len() as u64;
-        on_progress(downloaded, total);
-    }
-    if let Some(expected) = total {
-        if downloaded != expected {
-            anyhow::bail!("unexpected EOF: downloaded {downloaded} of {expected} bytes");
+        if let Some(expected) = total {
+            if downloaded != expected {
+                anyhow::bail!(
+                    "unexpected EOF: downloaded {downloaded} of {expected} bytes"
+                );
+            }
         }
+        file.flush().await?;
+        Ok::<(), anyhow::Error>(())
     }
-    file.flush().await?;
-    drop(file);
+    .await;
+
+    if let Err(err) = transfer {
+        let _ = fs::remove_file(&tmp_path).await;
+        return Err(err);
+    }
 
     if fs::try_exists(output).await.unwrap_or(false) {
         let _ = fs::remove_file(output).await;
@@ -431,6 +617,9 @@ pub async fn download_qobuz_backup_to_file<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
+    if is_cancelled(cancel) {
+        anyhow::bail!(CANCELLED_ERROR);
+    }
     if file_url.n_segments.unwrap_or(0) == 0 {
         if let Some(url) = file_url.url.as_deref().filter(|url| !url.trim().is_empty()) {
             return download_to_file(url, output, cancel, on_progress).await;
@@ -451,42 +640,44 @@ where
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).await?;
     }
-    let file_name = output
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("download");
-    let tmp_path = output.with_file_name(format!("{}.part", file_name));
-    if fs::try_exists(&tmp_path).await.unwrap_or(false) {
-        let _ = fs::remove_file(&tmp_path).await;
-    }
+    let tmp_path = temp_download_path(output);
 
-    let mut file = fs::File::create(&tmp_path).await?;
-    let mut downloaded = 0u64;
+    let transfer = async {
+        let mut file = fs::File::create(&tmp_path).await?;
+        let mut downloaded = 0u64;
 
-    let init_url = template.replace("$SEGMENT$", "0");
-    let init = download_segment(&init_url, cancel).await?;
-    let init_data = extract_flac_header(&init).unwrap_or(init);
-    file.write_all(&init_data).await?;
-    downloaded += init_data.len() as u64;
-    on_progress(downloaded, None);
-
-    for segment in 1..=n_segments {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path).await;
+        if is_cancelled(cancel) {
             anyhow::bail!(CANCELLED_ERROR);
         }
-
-        let url = template.replace("$SEGMENT$", &segment.to_string());
-        let mut data = download_segment(&url, cancel).await?;
-        let frames = decrypt_and_extract_frames(&mut data, key.as_ref());
-        file.write_all(&frames).await?;
-        downloaded += frames.len() as u64;
+        let init_url = template.replace("$SEGMENT$", "0");
+        let init = download_segment(&init_url, cancel).await?;
+        let init_data = extract_flac_header(&init).unwrap_or(init);
+        file.write_all(&init_data).await?;
+        downloaded += init_data.len() as u64;
         on_progress(downloaded, None);
-    }
 
-    file.flush().await?;
-    drop(file);
+        for segment in 1..=n_segments {
+            if is_cancelled(cancel) {
+                anyhow::bail!(CANCELLED_ERROR);
+            }
+
+            let url = template.replace("$SEGMENT$", &segment.to_string());
+            let mut data = download_segment(&url, cancel).await?;
+            let frames = decrypt_and_extract_frames(&mut data, key.as_ref());
+            file.write_all(&frames).await?;
+            downloaded += frames.len() as u64;
+            on_progress(downloaded, None);
+        }
+
+        file.flush().await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    if let Err(err) = transfer {
+        let _ = fs::remove_file(&tmp_path).await;
+        return Err(err);
+    }
 
     if fs::try_exists(output).await.unwrap_or(false) {
         let _ = fs::remove_file(output).await;
@@ -505,10 +696,10 @@ pub async fn download_artwork(url: &str, folder: &Path) -> Result<Option<PathBuf
 }
 
 async fn download_segment(url: &str, cancel: Option<&Arc<AtomicBool>>) -> Result<Vec<u8>> {
-    let client = reqwest::Client::new();
+    let client = http_client();
     let mut last_error = String::from("unknown segment download error");
     for attempt in 0..3 {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if is_cancelled(cancel) {
             anyhow::bail!(CANCELLED_ERROR);
         }
         if attempt > 0 {
@@ -525,6 +716,9 @@ async fn download_segment(url: &str, cancel: Option<&Arc<AtomicBool>>) -> Result
                 let expected = resp.content_length();
                 match resp.bytes().await {
                     Ok(bytes) => {
+                        if is_cancelled(cancel) {
+                            anyhow::bail!(CANCELLED_ERROR);
+                        }
                         if let Some(expected) = expected {
                             if bytes.len() as u64 != expected {
                                 last_error = format!(
@@ -681,6 +875,21 @@ pub fn max_disc_number(tracks: &[TrackDto]) -> i32 {
         .unwrap_or(1)
 }
 
+fn set_id3_text_if(tag: &mut id3::Tag, id: &str, value: Option<&str>) {
+    if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+        tag.set_text(id, value.to_string());
+    }
+}
+
+fn set_id3_extended_if(tag: &mut id3::Tag, description: &str, value: Option<&str>) {
+    if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+        tag.add_frame(ExtendedText {
+            description: description.to_string(),
+            value: value.to_string(),
+        });
+    }
+}
+
 fn tag_mp3_file(path: &Path, meta: &TagMetadata, cover_path: Option<&Path>) -> Result<()> {
     let mut tag = id3::Tag::read_from_path(path).unwrap_or_else(|_| id3::Tag::new());
     tag.set_title(&meta.title);
@@ -699,8 +908,9 @@ fn tag_mp3_file(path: &Path, meta: &TagMetadata, cover_path: Option<&Path>) -> R
     if meta.disc_total > 0 {
         tag.set_total_discs(meta.disc_total as u32);
     }
-    if let Ok(year) = meta.year.parse::<i32>() {
-        tag.set_year(year);
+    if !meta.date.trim().is_empty() {
+        tag.remove("TYER");
+        tag.set_text("TDRC", meta.date.clone());
     }
     if let Some(genre) = &meta.genre {
         tag.set_genre(genre);
@@ -708,11 +918,68 @@ fn tag_mp3_file(path: &Path, meta: &TagMetadata, cover_path: Option<&Path>) -> R
     if let Some(composer) = &meta.composer {
         tag.set_text("TCOM", composer.clone());
     }
+    set_id3_text_if(&mut tag, "TCOP", meta.copyright.as_deref());
+    set_id3_text_if(&mut tag, "TSRC", meta.isrc.as_deref());
+    set_id3_text_if(&mut tag, "TPUB", meta.label.as_deref());
     if let Some(comment) = &meta.comment {
         tag.add_frame(Comment {
             lang: "eng".to_string(),
             description: String::new(),
             text: comment.clone(),
+        });
+    }
+    set_id3_extended_if(&mut tag, "DESCRIPTION", meta.description.as_deref());
+    set_id3_extended_if(&mut tag, "BARCODE", meta.barcode.as_deref());
+    set_id3_extended_if(&mut tag, "WORK", meta.work.as_deref());
+    if let Some(work) = &meta.work {
+        tag.set_text("TIT1", work.clone());
+    }
+    set_id3_extended_if(
+        &mut tag,
+        "REPLAYGAIN_TRACK_GAIN",
+        meta.replaygain_track_gain.as_deref(),
+    );
+    set_id3_extended_if(
+        &mut tag,
+        "REPLAYGAIN_ALBUM_GAIN",
+        meta.replaygain_album_gain.as_deref(),
+    );
+    set_id3_extended_if(
+        &mut tag,
+        "REPLAYGAIN_TRACK_PEAK",
+        meta.replaygain_track_peak.as_deref(),
+    );
+    set_id3_extended_if(
+        &mut tag,
+        "REPLAYGAIN_ALBUM_PEAK",
+        meta.replaygain_album_peak.as_deref(),
+    );
+    set_id3_extended_if(
+        &mut tag,
+        "SOURCE_PLATFORM",
+        Some(meta.source_platform.as_str()),
+    );
+    set_id3_extended_if(
+        &mut tag,
+        "SOURCE_TRACK_ID",
+        Some(meta.source_track_id.as_str()),
+    );
+    set_id3_extended_if(
+        &mut tag,
+        "SOURCE_ALBUM_ID",
+        meta.source_album_id.as_deref(),
+    );
+    set_id3_extended_if(
+        &mut tag,
+        "SOURCE_ARTIST_ID",
+        meta.source_artist_id.as_deref(),
+    );
+    if let Some(lyrics) = &meta.lyrics {
+        tag.remove_all_lyrics();
+        tag.add_frame(Id3Lyrics {
+            lang: "eng".to_string(),
+            description: String::new(),
+            text: lyrics.clone(),
         });
     }
     tag.remove_all_pictures();
@@ -727,6 +994,12 @@ fn tag_mp3_file(path: &Path, meta: &TagMetadata, cover_path: Option<&Path>) -> R
     }
     tag.write_to_path(path, Version::Id3v24)?;
     Ok(())
+}
+
+fn set_vorbis_if(tag: &mut metaflac::Tag, key: &str, value: Option<&str>) {
+    if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+        tag.set_vorbis(key, vec![value.to_string()]);
+    }
 }
 
 fn tag_flac_file(path: &Path, meta: &TagMetadata, cover_path: Option<&Path>) -> Result<()> {
@@ -747,18 +1020,54 @@ fn tag_flac_file(path: &Path, meta: &TagMetadata, cover_path: Option<&Path>) -> 
     if meta.disc_total > 0 {
         tag.set_vorbis("DISCTOTAL", vec![meta.disc_total.to_string()]);
     }
-    if meta.year != "Unknown" {
-        tag.set_vorbis("DATE", vec![meta.year.clone()]);
-    }
-    if let Some(genre) = &meta.genre {
-        tag.set_vorbis("GENRE", vec![genre.clone()]);
-    }
-    if let Some(composer) = &meta.composer {
-        tag.set_vorbis("COMPOSER", vec![composer.clone()]);
-    }
-    if let Some(comment) = &meta.comment {
-        tag.set_vorbis("COMMENT", vec![comment.clone()]);
-    }
+    set_vorbis_if(&mut tag, "DATE", Some(meta.date.as_str()));
+    set_vorbis_if(&mut tag, "GENRE", meta.genre.as_deref());
+    set_vorbis_if(&mut tag, "COMPOSER", meta.composer.as_deref());
+    set_vorbis_if(&mut tag, "COMMENT", meta.comment.as_deref());
+    set_vorbis_if(&mut tag, "DESCRIPTION", meta.description.as_deref());
+    set_vorbis_if(&mut tag, "LYRICS", meta.lyrics.as_deref());
+    set_vorbis_if(&mut tag, "COPYRIGHT", meta.copyright.as_deref());
+    set_vorbis_if(&mut tag, "ISRC", meta.isrc.as_deref());
+    set_vorbis_if(&mut tag, "LABEL", meta.label.as_deref());
+    set_vorbis_if(&mut tag, "BARCODE", meta.barcode.as_deref());
+    set_vorbis_if(&mut tag, "WORK", meta.work.as_deref());
+    set_vorbis_if(&mut tag, "GROUPING", meta.work.as_deref());
+    set_vorbis_if(
+        &mut tag,
+        "REPLAYGAIN_TRACK_GAIN",
+        meta.replaygain_track_gain.as_deref(),
+    );
+    set_vorbis_if(
+        &mut tag,
+        "REPLAYGAIN_ALBUM_GAIN",
+        meta.replaygain_album_gain.as_deref(),
+    );
+    set_vorbis_if(
+        &mut tag,
+        "REPLAYGAIN_TRACK_PEAK",
+        meta.replaygain_track_peak.as_deref(),
+    );
+    set_vorbis_if(
+        &mut tag,
+        "REPLAYGAIN_ALBUM_PEAK",
+        meta.replaygain_album_peak.as_deref(),
+    );
+    set_vorbis_if(
+        &mut tag,
+        "SOURCE_PLATFORM",
+        Some(meta.source_platform.as_str()),
+    );
+    set_vorbis_if(
+        &mut tag,
+        "SOURCE_TRACK_ID",
+        Some(meta.source_track_id.as_str()),
+    );
+    set_vorbis_if(&mut tag, "SOURCE_ALBUM_ID", meta.source_album_id.as_deref());
+    set_vorbis_if(
+        &mut tag,
+        "SOURCE_ARTIST_ID",
+        meta.source_artist_id.as_deref(),
+    );
     tag.remove_picture_type(FlacPictureType::CoverFront);
     if let Some(cover_path) = cover_path {
         let data = std::fs::read(cover_path)?;
@@ -871,4 +1180,259 @@ fn format_template(template: &str, values: &[(&str, String)]) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn rich_track() -> TrackDto {
+        serde_json::from_value(json!({
+            "id": 42,
+            "title": "Song",
+            "isrc": "USABC1234567",
+            "copyright": "(P) 2020 Example Records",
+            "work": "Polovtsian Dances",
+            "release_date_original": "2020-05-01",
+            "track_number": 5,
+            "media_number": 2,
+            "performer": { "id": 7, "name": "Artist" },
+            "composer": { "id": 8, "name": "Composer" },
+            "audio_info": {
+                "replaygain_track_gain": -8.68,
+                "replaygain_track_peak": 0.977264
+            },
+            "album": {
+                "id": "abc123",
+                "title": "Album",
+                "artist": { "id": 9, "name": "Album Artist" },
+                "label": { "id": 3, "name": "Label" },
+                "upc": "0602488154758",
+                "description": "Album description",
+                "release_date_original": "2020-05-01",
+                "media_count": 2,
+                "genre": { "id": 1, "name": "Jazz" },
+                "replaygain_album_gain": -8.1,
+                "replaygain_album_peak": 1.001
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn builds_rich_tag_metadata() {
+        let settings = DownloadSettings::default();
+        let track = rich_track();
+        let meta = build_tag_metadata(
+            &settings,
+            &track,
+            "Song",
+            2,
+            12,
+            None,
+            None,
+            Some("[00:01.00]Hello"),
+        );
+        assert_eq!(meta.date, "2020-05-01");
+        assert_eq!(meta.genre.as_deref(), Some("Jazz"));
+        assert_eq!(meta.composer.as_deref(), Some("Composer"));
+        assert_eq!(meta.description.as_deref(), Some("Album description"));
+        assert_eq!(meta.lyrics.as_deref(), Some("[00:01.00]Hello"));
+        assert_eq!(meta.copyright.as_deref(), Some("℗ 2020 Example Records"));
+        assert_eq!(meta.isrc.as_deref(), Some("USABC1234567"));
+        assert_eq!(meta.label.as_deref(), Some("Label"));
+        assert_eq!(meta.barcode.as_deref(), Some("0602488154758"));
+        assert_eq!(meta.work.as_deref(), Some("Polovtsian Dances"));
+        assert_eq!(meta.replaygain_track_gain.as_deref(), Some("-8.68 dB"));
+        assert_eq!(meta.replaygain_album_gain.as_deref(), Some("-8.1 dB"));
+        assert_eq!(meta.replaygain_track_peak.as_deref(), Some("0.977264"));
+        assert_eq!(meta.replaygain_album_peak.as_deref(), Some("1.001"));
+        assert_eq!(meta.source_platform, "QOBUZ");
+        assert_eq!(meta.source_track_id, "42");
+        assert_eq!(meta.source_album_id.as_deref(), Some("abc123"));
+        assert_eq!(meta.source_artist_id.as_deref(), Some("7"));
+        assert_eq!(meta.disc_number, 2);
+        assert_eq!(meta.disc_total, 2);
+    }
+
+    #[test]
+    fn playlist_override_renumbers_and_omits_disc_tags() {
+        let settings = DownloadSettings::default();
+        let track = rich_track();
+        let meta = build_tag_metadata(
+            &settings,
+            &track,
+            "Song",
+            2,
+            20,
+            Some("Road Trip"),
+            Some(3),
+            None,
+        );
+        assert_eq!(meta.album, "Road Trip");
+        assert_eq!(meta.album_artist, "Various Artists");
+        assert_eq!(meta.track_number, 3);
+        assert_eq!(meta.track_total, 20);
+        assert_eq!(meta.disc_number, 0);
+        assert_eq!(meta.disc_total, 0);
+        // Track-level metadata still survives the playlist overrides.
+        assert_eq!(meta.isrc.as_deref(), Some("USABC1234567"));
+        assert_eq!(meta.date, "2020-05-01");
+    }
+
+    #[test]
+    fn normalizes_copyright_markers() {
+        assert_eq!(normalize_copyright("(c) test (P) other"), "© test ℗ other");
+    }
+
+    #[test]
+    fn temporary_download_paths_are_unique_and_local() {
+        let output = std::path::Path::new("/music/Album/Song.flac");
+        let first = temp_download_path(output);
+        let second = temp_download_path(output);
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), output.parent());
+        assert!(first.to_string_lossy().ends_with(".part"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_download_stops_before_network_or_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "qobuz-qt-cancel-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("song.flac");
+        let cancel = Arc::new(AtomicBool::new(true));
+        let err = download_to_file(
+            "http://127.0.0.1:1/never-contacted",
+            &output,
+            Some(&cancel),
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(CANCELLED_ERROR));
+        assert!(!output.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_rich_tags_to_mp3_and_flac() {
+        use id3::TagLike;
+        use std::process::Command;
+
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "qobuz-qt-tag-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let flac_path = dir.join("sample.flac");
+        let mp3_path = dir.join("sample.mp3");
+
+        let make_file = |path: &std::path::Path, codec: &str| {
+            Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=44100:cl=mono",
+                    "-t",
+                    "0.2",
+                    "-c:a",
+                    codec,
+                ])
+                .arg(path)
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        };
+
+        let track = rich_track();
+        let settings = DownloadSettings::default();
+        let meta = build_tag_metadata(
+            &settings,
+            &track,
+            "Song",
+            2,
+            12,
+            None,
+            None,
+            Some("[00:01.00]Hello"),
+        );
+
+        if make_file(&flac_path, "flac") {
+            tag_audio_file(&flac_path, "flac", &meta, None).unwrap();
+            let tag = metaflac::Tag::read_from_path(&flac_path).unwrap();
+            let vorbis = |key: &str| {
+                tag.get_vorbis(key)
+                    .and_then(|mut values| values.next().map(str::to_string))
+            };
+            assert_eq!(vorbis("DATE").as_deref(), Some("2020-05-01"));
+            assert_eq!(vorbis("ISRC").as_deref(), Some("USABC1234567"));
+            assert_eq!(vorbis("COPYRIGHT").as_deref(), Some("℗ 2020 Example Records"));
+            assert_eq!(vorbis("LABEL").as_deref(), Some("Label"));
+            assert_eq!(vorbis("BARCODE").as_deref(), Some("0602488154758"));
+            assert_eq!(vorbis("WORK").as_deref(), Some("Polovtsian Dances"));
+            assert_eq!(vorbis("GROUPING").as_deref(), Some("Polovtsian Dances"));
+            assert_eq!(vorbis("LYRICS").as_deref(), Some("[00:01.00]Hello"));
+            assert_eq!(vorbis("REPLAYGAIN_TRACK_GAIN").as_deref(), Some("-8.68 dB"));
+            assert_eq!(vorbis("SOURCE_PLATFORM").as_deref(), Some("QOBUZ"));
+            assert_eq!(vorbis("SOURCE_TRACK_ID").as_deref(), Some("42"));
+        }
+
+        if make_file(&mp3_path, "libmp3lame") {
+            tag_audio_file(&mp3_path, "mp3", &meta, None).unwrap();
+            let tag = id3::Tag::read_from_path(&mp3_path).unwrap();
+            assert_eq!(tag.title(), Some("Song"));
+            assert_eq!(
+                tag.get("TDRC").and_then(|frame| frame.content().text()),
+                Some("2020-05-01")
+            );
+            assert_eq!(
+                tag.get("TCOP").and_then(|frame| frame.content().text()),
+                Some("℗ 2020 Example Records")
+            );
+            assert_eq!(
+                tag.get("TSRC").and_then(|frame| frame.content().text()),
+                Some("USABC1234567")
+            );
+            assert_eq!(
+                tag.get("TPUB").and_then(|frame| frame.content().text()),
+                Some("Label")
+            );
+            assert_eq!(
+                tag.get("TIT1").and_then(|frame| frame.content().text()),
+                Some("Polovtsian Dances")
+            );
+            assert_eq!(
+                tag.lyrics().next().map(|lyrics| lyrics.text.as_str()),
+                Some("[00:01.00]Hello")
+            );
+            assert!(tag.extended_texts().any(|text| {
+                text.description == "BARCODE" && text.value == "0602488154758"
+            }));
+            assert!(tag.extended_texts().any(|text| {
+                text.description == "SOURCE_PLATFORM" && text.value == "QOBUZ"
+            }));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

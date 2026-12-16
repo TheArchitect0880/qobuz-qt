@@ -118,6 +118,13 @@ void Tracks::loadTracks(const QJsonArray &tracks)
     m_model->setTracks(tracks, false, /*useSequential=*/true);
 }
 
+void Tracks::appendTracks(const QJsonArray &tracks)
+{
+    if (tracks.isEmpty())
+        return;
+    m_model->appendTracks(tracks, false, /*useSequential=*/true);
+}
+
 void Tracks::loadAlbum(const QJsonObject &album)
 {
     setPlaylistContext(0);

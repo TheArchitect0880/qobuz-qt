@@ -1,5 +1,7 @@
 #pragma once
 
+#include "album.hpp"
+
 #include <QDialog>
 #include <QFormLayout>
 #include <QDialogButtonBox>
@@ -39,8 +41,41 @@ inline void show(const QJsonObject &track, QWidget *parent)
         addRow(QObject::tr("Composer"), composer["name"].toString());
 
     const QJsonObject album = track["album"].toObject();
-    addRow(QObject::tr("Album"), album["title"].toString());
+    addRow(QObject::tr("Album"), AlbumInfo::displayTitle(album));
+
+    QStringList awardNames;
+    for (const QJsonValue &value : AlbumInfo::awards(album)) {
+        const QString name = AlbumInfo::awardDisplay(value.toObject());
+        if (!name.isEmpty())
+            awardNames << name;
+    }
+    if (!awardNames.isEmpty())
+        addRow(QObject::tr("Awards"), awardNames.join(QStringLiteral("\n")));
     addRow(QObject::tr("Album artist"), album["artist"].toObject()["name"].toString());
+
+    const QString work = track["work"].toString().trimmed();
+    addRow(QObject::tr("Work"), work);
+
+    QString releaseDate = track["release_date_original"].toString().trimmed();
+    if (releaseDate.isEmpty())
+        releaseDate = album["release_date_original"].toString().trimmed();
+    addRow(QObject::tr("Release date"), releaseDate);
+
+    addRow(QObject::tr("ISRC"), track["isrc"].toString().trimmed());
+
+    QString copyright = track["copyright"].toString().trimmed();
+    if (copyright.isEmpty())
+        copyright = album["copyright"].toString().trimmed();
+    addRow(QObject::tr("Copyright"), copyright);
+
+    const QString labelName = album["label"].toObject()["name"].toString().trimmed();
+    addRow(QObject::tr("Label"), labelName);
+    addRow(QObject::tr("UPC"), album["upc"].toString().trimmed());
+
+    QString description = track["description"].toString().trimmed();
+    if (description.isEmpty())
+        description = album["description"].toString().trimmed();
+    addRow(QObject::tr("Description"), description);
 
     const int trackNum = track["track_number"].toInt();
     const int discNum  = track["media_number"].toInt();

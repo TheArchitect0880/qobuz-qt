@@ -1,9 +1,14 @@
 #include "artistview.hpp"
 #include "../model/tracklistmodel.hpp"
+#include "../util/album.hpp"
 #include "../util/albumqueuehelper.hpp"
+#include "../util/artworkcache.hpp"
+#include "../util/style.hpp"
 
 #include <QAction>
+#include <functional>
 #include <QButtonGroup>
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -17,9 +22,6 @@
 #include <QJsonValue>
 #include <QListWidget>
 #include <QMenu>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
-#include <QNetworkRequest>
 #include <QPainter>
 #include <QPainterPath>
 #include <QRegularExpression>
@@ -41,6 +43,7 @@ constexpr int CoverUrlRole     = Qt::UserRole + 12;
 constexpr int CoverPixmapRole  = Qt::UserRole + 13;
 constexpr int AlbumJsonRole    = Qt::UserRole + 14;
 constexpr int QualityRole      = Qt::UserRole + 15;
+constexpr int ExplicitRole     = Qt::UserRole + 16;
 
 enum class AlbumQuality {
     Unknown = 0,
@@ -48,62 +51,12 @@ enum class AlbumQuality {
     HiRes = 2,
 };
 
-constexpr int kCardWidth  = 184;
-constexpr int kCardHeight = 224;
-constexpr int kCoverSize  = 152;
-constexpr int kPortraitSize = 128;
+constexpr int kPreferredCardWidth = 184;
+constexpr int kMaxCardWidth       = 240;
+constexpr int kCardHeightExtra    = 70;
+constexpr int kCardSidePadding    = 11;
+constexpr int kPortraitSize       = 128;
 
-const QString kHeaderButtonStyle = QStringLiteral(
-    "QPushButton { padding: 6px 16px; border-radius: 4px; font-weight: bold; }");
-
-const QString kPlayButtonStyle = kHeaderButtonStyle + QStringLiteral(
-    "QPushButton { background: #FFB232; color: #101010; border: 1px solid #FFB232; }"
-    "QPushButton:hover { background: #ffc24d; }"
-    "QPushButton:pressed { background: #e09e28; }"
-    "QPushButton:disabled { background: #333; color: #777; border-color: #333; }");
-
-const QString kOutlineButtonStyle = kHeaderButtonStyle + QStringLiteral(
-    "QPushButton { background: #2a2a2a; color: #FFB232; border: 1px solid #FFB232; }"
-    "QPushButton:hover { background: #333; }"
-    "QPushButton:pressed { background: #3a3a3a; }"
-    "QPushButton:disabled { color: #666; border-color: #444; }");
-
-const QString kFavButtonStyle = kHeaderButtonStyle + QStringLiteral(
-    "QPushButton { background: #2a2a2a; color: #ccc; border: 1px solid #555; }"
-    "QPushButton:hover { border-color: #FFB232; color: #FFB232; }"
-    "QPushButton:pressed { background: #333; }");
-
-const QString kFavActiveButtonStyle = kHeaderButtonStyle + QStringLiteral(
-    "QPushButton { background: #2a2a2a; color: #FFB232; border: 1px solid #FFB232; }"
-    "QPushButton:hover { background: #333; }"
-    "QPushButton:pressed { background: #3a3a3a; }");
-
-const QString kToggleStyle = QStringLiteral(
-    "QPushButton { text-align: left; font-weight: bold; font-size: 13px;"
-    "  padding: 7px 4px; border: none; border-bottom: 1px solid #2f2f2f;"
-    "  background: transparent; }"
-    "QPushButton:hover { background: #1e1e1e; }");
-
-const QString kLinkButtonStyle = QStringLiteral(
-    "QPushButton { border: none; background: transparent; color: #FFB232;"
-    "  font-weight: bold; padding: 2px 4px; text-align: left; }"
-    "QPushButton:hover { color: #ffc24d; }"
-    "QPushButton:disabled { color: #777; }");
-
-const QString kFilterButtonStyle = QStringLiteral(
-    "QPushButton { background: #202020; border: 1px solid #333; border-radius: 13px;"
-    "  padding: 4px 12px; color: #bbb; font-weight: bold; }"
-    "QPushButton:hover { border-color: #FFB232; color: #FFB232; }"
-    "QPushButton:checked { background: #FFB232; color: #101010; border-color: #FFB232; }");
-
-QString albumTitle(const QJsonObject &album)
-{
-    const QString base = album["title"].toString();
-    const QString version = album["version"].toString().trimmed();
-    return version.isEmpty()
-        ? base
-        : base + QStringLiteral(" (") + version + QLatin1Char(')');
-}
 
 QString albumYear(const QJsonObject &album)
 {
@@ -158,6 +111,16 @@ QPixmap squarePixmap(const QPixmap &source, int size)
     return out;
 }
 
+QPixmap scaledCoverPixmap(const QPixmap &source, int logicalSize, qreal dpr)
+{
+    if (source.isNull() || logicalSize <= 0)
+        return {};
+    const int physicalSize = qMax(1, qRound(logicalSize * qMax<qreal>(1.0, dpr)));
+    QPixmap out = squarePixmap(source, physicalSize);
+    out.setDevicePixelRatio(qMax<qreal>(1.0, dpr));
+    return out;
+}
+
 QPixmap roundedPixmap(const QPixmap &source, int size, qreal radius)
 {
     QPixmap out(size, size);
@@ -200,6 +163,32 @@ class ArtistAlbumGrid : public QListWidget
 public:
     explicit ArtistAlbumGrid(QWidget *parent = nullptr) : QListWidget(parent) {}
 
+    std::function<void()> onGeometryChanged;
+
+    int coverSize() const { return m_coverSize; }
+
+    void updateGridForCurrentWidth()
+    {
+        const int width = viewport()->width();
+        if (width <= 0)
+            return;
+        const int columns = qMax(1, qRound(static_cast<double>(width) / kPreferredCardWidth));
+        const int cellWidth = qMax(1, qMin(width / columns, kMaxCardWidth));
+        const int cover = qMax(1, cellWidth - kCardSidePadding * 2);
+        const int cellHeight = cover + kCardHeightExtra;
+        const QSize size(cellWidth, cellHeight);
+        m_coverSize = cover;
+        if (gridSize() == size)
+            return;
+        setGridSize(size);
+        for (int i = 0; i < count(); ++i) {
+            if (QListWidgetItem *it = item(i))
+                it->setSizeHint(size);
+        }
+        if (onGeometryChanged)
+            onGeometryChanged();
+    }
+
     void refreshLayoutHeight()
     {
         if (m_updatingHeight)
@@ -230,11 +219,13 @@ protected:
     void resizeEvent(QResizeEvent *event) override
     {
         QListWidget::resizeEvent(event);
+        updateGridForCurrentWidth();
         refreshLayoutHeight();
     }
 
 private:
     bool m_updatingHeight = false;
+    int m_coverSize = kPreferredCardWidth - kCardSidePadding * 2;
 };
 
 class AlbumCardDelegate : public QStyledItemDelegate
@@ -244,7 +235,12 @@ public:
 
     QSize sizeHint(const QStyleOptionViewItem &, const QModelIndex &) const override
     {
-        return QSize(kCardWidth, kCardHeight);
+        if (const auto *view = qobject_cast<const QListWidget *>(parent())) {
+            const QSize grid = view->gridSize();
+            if (grid.isValid())
+                return grid;
+        }
+        return QSize(kPreferredCardWidth, kPreferredCardWidth + kCardHeightExtra);
     }
 
     void paint(QPainter *p, const QStyleOptionViewItem &option,
@@ -264,8 +260,9 @@ public:
             p->drawRoundedRect(card.adjusted(0, 0, -1, -1), 6, 6);
         }
 
-        const QRect cover(card.x() + (card.width() - kCoverSize) / 2,
-                          card.y() + 6, kCoverSize, kCoverSize);
+        const int coverSide = qMax(1, card.width() - 16);
+        const QRect cover(card.x() + (card.width() - coverSide) / 2,
+                          card.y() + 6, coverSide, coverSide);
 
         p->save();
         QPainterPath clip;
@@ -307,6 +304,25 @@ public:
                 p->drawRoundedRect(badge.adjusted(0, 0, -1, -1), 3, 3);
                 p->setPen(QColor("#d0d0d0"));
             }
+            p->drawText(badge, Qt::AlignCenter, badgeText);
+        }
+
+        if (index.data(ExplicitRole).toBool()) {
+            const QString badgeText =
+                QCoreApplication::translate("ArtistView", "Explicit");
+            QFont badgeFont = option.font;
+            badgeFont.setPointSizeF(qMax(7.0, option.font.pointSizeF() * 0.72));
+            badgeFont.setBold(true);
+            const QFontMetrics badgeMetrics(badgeFont);
+            const int badgeWidth = badgeMetrics.horizontalAdvance(badgeText) + 10;
+            const int badgeHeight = badgeMetrics.height() + 4;
+            const QRect badge(cover.left() + 6, cover.top() + 6,
+                              badgeWidth, badgeHeight);
+            p->setFont(badgeFont);
+            p->setPen(QPen(QColor("#bdbdbd"), 1));
+            p->setBrush(QColor(20, 20, 20, 220));
+            p->drawRoundedRect(badge.adjusted(0, 0, -1, -1), 3, 3);
+            p->setPen(QColor("#f0f0f0"));
             p->drawText(badge, Qt::AlignCenter, badgeText);
         }
 
@@ -398,7 +414,7 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     m_bioLabel->setAlignment(Qt::AlignLeft | Qt::AlignTop);
     m_bioReadMore = new QPushButton(tr("Read more"), info);
     m_bioReadMore->setCursor(Qt::PointingHandCursor);
-    m_bioReadMore->setStyleSheet(kLinkButtonStyle);
+    m_bioReadMore->setStyleSheet(AppStyle::linkButtonStyle());
     m_bioReadMore->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     bioRow->addWidget(m_bioLabel, 1);
     bioRow->addWidget(m_bioReadMore, 0, Qt::AlignBottom);
@@ -409,17 +425,17 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     btnRow->setContentsMargins(0, 5, 0, 0);
 
     m_playBtn = new QPushButton(tr("▶  Play top tracks"), info);
-    m_playBtn->setStyleSheet(kPlayButtonStyle);
+    m_playBtn->setStyleSheet(AppStyle::primaryButtonStyle());
 
     m_shuffleBtn = new QPushButton(tr("⇄  Shuffle"), info);
-    m_shuffleBtn->setStyleSheet(kOutlineButtonStyle);
+    m_shuffleBtn->setStyleSheet(AppStyle::outlineButtonStyle());
     m_shuffleMenu = new QMenu(m_shuffleBtn);
     m_shuffleTopAction = m_shuffleMenu->addAction(tr("Shuffle top tracks"));
     m_shuffleAllAction = m_shuffleMenu->addAction(tr("Shuffle all releases"));
     m_shuffleBtn->setMenu(m_shuffleMenu);
 
     m_favBtn = new QPushButton(tr("♡  Favourite"), info);
-    m_favBtn->setStyleSheet(kFavButtonStyle);
+    m_favBtn->setStyleSheet(AppStyle::favoriteButtonStyle());
 
     btnRow->addWidget(m_playBtn);
     btnRow->addWidget(m_shuffleBtn);
@@ -433,47 +449,26 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
 
     m_albumQueueHelper = new AlbumQueueHelper(m_backend, m_queue, this);
 
-    // --- Network manager for artist portrait and album covers ---
-    m_nam = new QNetworkAccessManager(this);
-    connect(m_nam, &QNetworkAccessManager::finished, this,
-            [this](QNetworkReply *reply) {
-        reply->deleteLater();
-        const QString requestUrl = reply->request().url().toString();
-
-        if (reply->property("portraitGeneration").isValid()) {
-            if (reply->property("portraitGeneration").toInt() != m_portraitGeneration
-                || requestUrl != m_currentArtUrl)
-                return;
-            if (reply->error() != QNetworkReply::NoError) {
-                m_currentArtUrl.clear();
-                requestNextPortrait();
-                return;
-            }
-            QPixmap pix;
-            if (pix.loadFromData(reply->readAll())) {
-                m_artLabel->setPixmap(roundedPixmap(pix, kPortraitSize, 14));
-            } else {
-                m_currentArtUrl.clear();
-                requestNextPortrait();
-            }
+    // --- Shared artwork cache for artist portrait and album covers ---
+    connect(&ArtworkCache::instance(), &ArtworkCache::loaded, this,
+            [this](const QString &url, const QPixmap &pixmap) {
+        if (url == m_pendingPortraitUrl) {
+            m_pendingPortraitUrl.clear();
+            m_artLabel->setPixmap(roundedPixmap(pixmap, kPortraitSize, 14));
+        }
+        if (m_pendingCovers.remove(url))
+            applyCoverToGrid(url, pixmap);
+    });
+    connect(&ArtworkCache::instance(), &ArtworkCache::failed, this,
+            [this](const QString &url) {
+        if (url == m_pendingPortraitUrl) {
+            m_pendingPortraitUrl.clear();
+            m_currentArtUrl.clear();
+            requestNextPortrait();
             return;
         }
-
-        if (!m_pendingCovers.contains(requestUrl))
-            return;
-        m_pendingCovers.remove(requestUrl);
-        if (reply->error() != QNetworkReply::NoError) {
-            m_failedCovers.insert(requestUrl);
-            return;
-        }
-        QPixmap pix;
-        if (!pix.loadFromData(reply->readAll())) {
-            m_failedCovers.insert(requestUrl);
-            return;
-        }
-        const QPixmap scaled = squarePixmap(pix, kCoverSize);
-        m_coverCache.insert(requestUrl, scaled);
-        applyCoverToGrid(requestUrl, scaled);
+        if (m_pendingCovers.remove(url))
+            m_failedCovers.insert(url);
     });
 
     // --- Scrollable content: top tracks + discography ---
@@ -498,7 +493,7 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     m_topTracksToggle->setChecked(true);
     m_topTracksToggle->setFlat(true);
     m_topTracksToggle->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    m_topTracksToggle->setStyleSheet(kToggleStyle);
+    m_topTracksToggle->setStyleSheet(AppStyle::sectionToggleStyle());
     ttLayout->addWidget(m_topTracksToggle);
 
     m_topTracks = new List::Tracks(backend, queue, m_topTracksSection);
@@ -513,7 +508,7 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     ttLayout->addWidget(m_topTracks);
 
     m_topTracksMoreBtn = new QPushButton(m_topTracksSection);
-    m_topTracksMoreBtn->setStyleSheet(kLinkButtonStyle);
+    m_topTracksMoreBtn->setStyleSheet(AppStyle::linkButtonStyle());
     m_topTracksMoreBtn->setCursor(Qt::PointingHandCursor);
     ttLayout->addWidget(m_topTracksMoreBtn, 0, Qt::AlignLeft);
 
@@ -553,7 +548,7 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     for (const QString &type : releaseTypes()) {
         auto *btn = new QPushButton(releaseTypeLabel(type), content);
         btn->setCheckable(true);
-        btn->setStyleSheet(kFilterButtonStyle);
+        btn->setStyleSheet(AppStyle::filterButtonStyle());
         btn->setCursor(Qt::PointingHandCursor);
         m_filterGroup->addButton(btn);
         m_filterButtons.insert(type, btn);
@@ -575,9 +570,9 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     m_releaseStatus->setWordWrap(true);
     m_releaseStatus->setStyleSheet(QStringLiteral("color: #aaa;"));
     m_releaseRetryBtn = new QPushButton(tr("Retry"), content);
-    m_releaseRetryBtn->setStyleSheet(kOutlineButtonStyle);
+    m_releaseRetryBtn->setStyleSheet(AppStyle::outlineButtonStyle());
     m_loadMoreBtn = new QPushButton(tr("Load more"), content);
-    m_loadMoreBtn->setStyleSheet(kLinkButtonStyle);
+    m_loadMoreBtn->setStyleSheet(AppStyle::linkButtonStyle());
     m_loadMoreBtn->setCursor(Qt::PointingHandCursor);
     statusRow->addWidget(m_releaseStatus, 1);
     statusRow->addWidget(m_releaseRetryBtn);
@@ -592,8 +587,6 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     m_albumGrid->setResizeMode(QListView::Adjust);
     m_albumGrid->setMovement(QListView::Static);
     m_albumGrid->setUniformItemSizes(true);
-    m_albumGrid->setGridSize(QSize(kCardWidth, kCardHeight));
-    m_albumGrid->setSpacing(4);
     m_albumGrid->setSelectionMode(QAbstractItemView::SingleSelection);
     m_albumGrid->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_albumGrid->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -605,6 +598,14 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
         "QListWidget#artistAlbumGrid:focus { border: none; }"));
     m_albumGrid->setItemDelegate(new AlbumCardDelegate(m_albumGrid));
     m_albumGrid->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_coverResizeTimer = new QTimer(this);
+    m_coverResizeTimer->setSingleShot(true);
+    m_coverResizeTimer->setInterval(80);
+    connect(m_coverResizeTimer, &QTimer::timeout, this, &ArtistView::refreshCoverPixmaps);
+    m_albumGrid->onGeometryChanged = [this] {
+        if (m_coverResizeTimer)
+            m_coverResizeTimer->start();
+    };
     contentLayout->addWidget(m_albumGrid);
     contentLayout->addStretch(1);
 
@@ -659,6 +660,7 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
             m_favArtistIds.remove(m_artistId);
         }
         setFaved(m_isFaved);
+        emit artistFavoriteChanged(m_artistId, m_isFaved);
     });
 
     m_releases.clear();
@@ -728,8 +730,8 @@ void ArtistView::setArtist(const QJsonObject &artist)
 
     // Artist portrait: build candidates from all common Qobuz shapes and try
     // larger sizes before falling back to a placeholder.
-    ++m_portraitGeneration;
     m_currentArtUrl.clear();
+    m_pendingPortraitUrl.clear();
     m_portraitCandidates = portraitCandidates(artist);
     m_artLabel->setPixmap(artistPlaceholderPixmap(kPortraitSize));
     requestNextPortrait();
@@ -885,15 +887,20 @@ void ArtistView::rebuildAlbumGrid()
     if (!m_albumGrid)
         return;
     m_albumGrid->clear();
+    m_albumGrid->updateGridForCurrentWidth();
+    const QSize cellSize = m_albumGrid->gridSize().isValid()
+        ? m_albumGrid->gridSize()
+        : QSize(kPreferredCardWidth, kPreferredCardWidth + kCardHeightExtra);
     const ArtistReleaseState state = m_releases.value(m_currentFilter);
     for (const QJsonValue &value : state.items) {
         const QJsonObject album = value.toObject();
         const QString id = album["id"].toString();
         if (id.isEmpty())
             continue;
-        const QString title = albumTitle(album);
+        const QString title = AlbumInfo::title(album);
         const QString year = albumYear(album);
         const AlbumQuality quality = albumQuality(album);
+        const bool explicitAlbum = AlbumInfo::isExplicit(album);
         const QString coverUrl = albumCoverUrl(album);
 
         QString qualityText;
@@ -907,22 +914,29 @@ void ArtistView::rebuildAlbumGrid()
         item->setData(AlbumJsonRole, album);
         item->setData(SubtitleRole, year);
         item->setData(QualityRole, static_cast<int>(quality));
+        item->setData(ExplicitRole, explicitAlbum);
         item->setData(CoverUrlRole, coverUrl);
-        item->setSizeHint(QSize(kCardWidth, kCardHeight));
+        item->setSizeHint(cellSize);
         QStringList tooltip;
-        tooltip << title;
+        tooltip << AlbumInfo::displayTitle(album);
         if (!year.isEmpty())
             tooltip << year;
         if (!qualityText.isEmpty())
             tooltip << qualityText;
-        item->setToolTip(tooltip.join(QStringLiteral("\n")));
-        if (!coverUrl.isEmpty()) {
-            if (m_coverCache.contains(coverUrl))
-                item->setData(CoverPixmapRole, m_coverCache.value(coverUrl));
-            else
-                queueCoverFetch(coverUrl);
+        if (explicitAlbum)
+            tooltip << tr("Explicit");
+        for (const QJsonValue &awardValue : AlbumInfo::awards(album)) {
+            const QString award = AlbumInfo::awardDisplay(awardValue.toObject());
+            if (!award.isEmpty())
+                tooltip << tr("Award: %1").arg(award);
         }
+        item->setToolTip(tooltip.join(QStringLiteral("\n")));
+        if (!coverUrl.isEmpty()
+            && ArtworkCache::instance().pixmap(coverUrl).isNull()
+            && !m_failedCovers.contains(coverUrl))
+            queueCoverFetch(coverUrl);
     }
+    refreshCoverPixmaps();
     m_albumGrid->setVisible(!state.items.isEmpty());
     m_albumGrid->refreshLayoutHeight();
     QTimer::singleShot(0, this, [this] {
@@ -1036,15 +1050,12 @@ void ArtistView::scheduleScrollRestore()
 
 void ArtistView::queueCoverFetch(const QString &url)
 {
-    if (url.isEmpty() || m_coverCache.contains(url)
-        || m_pendingCovers.contains(url) || m_failedCovers.contains(url))
+    if (url.isEmpty() || m_pendingCovers.contains(url)
+        || m_failedCovers.contains(url)
+        || !ArtworkCache::instance().pixmap(url).isNull())
         return;
     m_pendingCovers.insert(url);
-    QNetworkRequest request{QUrl(url)};
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
-                         QNetworkRequest::NoLessSafeRedirectPolicy);
-    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Mozilla/5.0"));
-    m_nam->get(request);
+    ArtworkCache::instance().request(url);
 }
 
 QStringList ArtistView::portraitCandidates(const QJsonObject &artist) const
@@ -1109,16 +1120,20 @@ void ArtistView::requestNextPortrait()
         const QString url = m_portraitCandidates.takeFirst();
         if (url.isEmpty())
             continue;
+        const QPixmap cached = ArtworkCache::instance().pixmap(url);
+        if (!cached.isNull()) {
+            m_currentArtUrl = url;
+            m_pendingPortraitUrl.clear();
+            m_artLabel->setPixmap(roundedPixmap(cached, kPortraitSize, 14));
+            return;
+        }
         m_currentArtUrl = url;
-        QNetworkRequest request{QUrl(url)};
-        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
-                             QNetworkRequest::NoLessSafeRedirectPolicy);
-        request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Mozilla/5.0"));
-        QNetworkReply *reply = m_nam->get(request);
-        reply->setProperty("portraitGeneration", m_portraitGeneration);
+        m_pendingPortraitUrl = url;
+        ArtworkCache::instance().request(url);
         return;
     }
     m_currentArtUrl.clear();
+    m_pendingPortraitUrl.clear();
     m_artLabel->setPixmap(artistPlaceholderPixmap(kPortraitSize));
 }
 
@@ -1132,7 +1147,7 @@ void ArtistView::onAlbumContextMenu(const QPoint &pos)
     if (albumId.isEmpty())
         return;
     const QJsonObject album = item->data(AlbumJsonRole).toJsonObject();
-    QString title = albumTitle(album);
+    QString title = AlbumInfo::displayTitle(album);
     if (title.isEmpty())
         title = item->text();
     const bool isFav = m_favAlbumIds.contains(albumId);
@@ -1178,12 +1193,34 @@ void ArtistView::onAlbumContextMenu(const QPoint &pos)
 
 void ArtistView::applyCoverToGrid(const QString &url, const QPixmap &pixmap)
 {
-    if (!m_albumGrid)
+    if (!m_albumGrid || pixmap.isNull())
         return;
+    const QPixmap scaled = scaledCoverPixmap(
+        pixmap, m_albumGrid->coverSize(), m_albumGrid->devicePixelRatioF());
     for (int i = 0; i < m_albumGrid->count(); ++i) {
         QListWidgetItem *item = m_albumGrid->item(i);
         if (item && item->data(CoverUrlRole).toString() == url)
-            item->setData(CoverPixmapRole, pixmap);
+            item->setData(CoverPixmapRole, scaled);
+    }
+    m_albumGrid->viewport()->update();
+}
+
+void ArtistView::refreshCoverPixmaps()
+{
+    if (!m_albumGrid)
+        return;
+    const int coverSize = m_albumGrid->coverSize();
+    const qreal dpr = m_albumGrid->devicePixelRatioF();
+    for (int i = 0; i < m_albumGrid->count(); ++i) {
+        QListWidgetItem *item = m_albumGrid->item(i);
+        if (!item)
+            continue;
+        const QString url = item->data(CoverUrlRole).toString();
+        if (url.isEmpty())
+            continue;
+        const QPixmap source = ArtworkCache::instance().pixmap(url);
+        if (!source.isNull())
+            item->setData(CoverPixmapRole, scaledCoverPixmap(source, coverSize, dpr));
     }
     m_albumGrid->viewport()->update();
 }
@@ -1277,11 +1314,16 @@ void ArtistView::restoreViewState(const QString &filter, int scrollPosition)
 
 void ArtistView::hideEvent(QHideEvent *event)
 {
+    cancelPendingDeepShuffle();
+    QWidget::hideEvent(event);
+}
+
+void ArtistView::cancelPendingDeepShuffle()
+{
     if (m_deepShuffleRequestId != 0) {
         m_deepShuffleRequestId = 0;
         updateShuffleAvailability();
     }
-    QWidget::hideEvent(event);
 }
 
 void ArtistView::onDeepShuffleTracks(const QJsonArray &tracks, quint64 requestId)
@@ -1323,5 +1365,5 @@ void ArtistView::setFaved(bool faved)
 {
     m_isFaved = faved;
     m_favBtn->setText(faved ? tr("♥  Favourited") : tr("♡  Favourite"));
-    m_favBtn->setStyleSheet(faved ? kFavActiveButtonStyle : kFavButtonStyle);
+    m_favBtn->setStyleSheet(faved ? AppStyle::favoriteActiveButtonStyle() : AppStyle::favoriteButtonStyle());
 }

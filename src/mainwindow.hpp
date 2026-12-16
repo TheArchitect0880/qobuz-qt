@@ -50,6 +50,9 @@ private slots:
     void onFavTracksLoaded(const QJsonObject &result);
     void onFavAlbumsLoaded(const QJsonObject &result);
     void onFavArtistsLoaded(const QJsonObject &result);
+    void onFavTracksFailed(const QString &error, int offset);
+    void onFavAlbumsFailed(const QString &error, int offset);
+    void onFavArtistsFailed(const QString &error, int offset);
     void onAlbumLoaded(const QJsonObject &album);
     void onArtistLoaded(const QJsonObject &artist);
     void onPlaylistLoaded(const QJsonObject &playlist);
@@ -79,6 +82,9 @@ private:
     QSet<QString> m_favAlbumIds;
     QSet<qint64> m_favArtistIds;
     QSet<qint64> m_favTrackIds;
+    int m_favTrackTotal = 0;
+    int m_favAlbumTotal = 0;
+    int m_favArtistTotal = 0;
     bool m_showFavTracksOnLoad = false;
     bool m_showFavAlbumsOnLoad = false;
     bool m_showFavArtistsOnLoad = false;
@@ -97,6 +103,7 @@ private:
         FavArtists,
         Artist,
         Genres,
+        Awards,
         Playlists,
     };
     struct NavEntry {
@@ -106,6 +113,8 @@ private:
         qint64 selectedTrackId = 0;
         int scrollPosition = 0;
         QString artistFilter;
+        QString awardName;
+        QString awardPublication;
 
         NavEntry() = default;
         NavEntry(NavType t, QString i, qint64 n)
@@ -166,6 +175,7 @@ private:
     void goForward();
     void restoreNav(const NavEntry &entry);
     void updateNavigationActions();
+    void updateLibraryActiveItem();
     void setTrackFavorite(qint64 trackId, bool favorite);
     void setAlbumFavorite(const QString &albumId, bool favorite);
 };

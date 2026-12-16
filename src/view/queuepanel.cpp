@@ -1,4 +1,5 @@
 #include "queuepanel.hpp"
+#include "../util/album.hpp"
 #include "../util/trackinfo.hpp"
 
 #include <QVBoxLayout>
@@ -296,7 +297,7 @@ void QueuePanel::onContextMenu(const QPoint &pos)
     const qint64 artistId = static_cast<qint64>(
         trackJson["performer"].toObject()["id"].toDouble());
     const QString artistName = trackJson["performer"].toObject()["name"].toString();
-    const QString albumTitle = trackJson["album"].toObject()["title"].toString();
+    const QString albumTitle = AlbumInfo::displayTitle(trackJson["album"].toObject());
 
     if (!albumId.isEmpty()) {
         menu.addSeparator();

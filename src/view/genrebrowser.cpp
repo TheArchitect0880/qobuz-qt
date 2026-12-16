@@ -1,11 +1,13 @@
 #include "genrebrowser.hpp"
 #include "../util/colors.hpp"
 #include "../util/albumqueuehelper.hpp"
+#include "../util/style.hpp"
 
 #include <QAction>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QHeaderView>
+#include <QHideEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
@@ -30,77 +32,85 @@ GenreBrowserView::GenreBrowserView(QobuzBackend *backend, PlayQueue *queue, QWid
     layout->setSpacing(0);
 
     auto *topBar = new QWidget(this);
-    auto *topLayout = new QHBoxLayout(topBar);
-    topLayout->setContentsMargins(8, 6, 8, 6);
+    topBar->setObjectName(QStringLiteral("pageHeader"));
+    topBar->setStyleSheet(AppStyle::pageHeaderStyle());
+    auto *topColumn = new QVBoxLayout(topBar);
+    topColumn->setContentsMargins(14, 10, 14, 8);
+    topColumn->setSpacing(6);
+
+    m_pageTitle = new QLabel(tr("Browse"), topBar);
+    AppStyle::configurePageTitle(m_pageTitle);
+    topColumn->addWidget(m_pageTitle);
+
+    auto *topLayout = new QHBoxLayout;
+    topLayout->setContentsMargins(0, 0, 0, 0);
     topLayout->setSpacing(6);
+    topColumn->addLayout(topLayout);
+    static constexpr int controlHeight = 28;
+    const QString labelStyle = QStringLiteral("color: #bbbbbb;");
 
-    QFont topFont = topBar->font();
-    if (topFont.pointSize() > 0)
-        topFont.setPointSize(topFont.pointSize() + 1);
-    static constexpr int controlHeight = 30;
-
-    m_browseLabel = new QLabel(tr("Show:"), this);
-    m_browseLabel->setFont(topFont);
+    m_browseLabel = new QLabel(tr("Show:"), topBar);
+    m_browseLabel->setStyleSheet(labelStyle);
     topLayout->addWidget(m_browseLabel);
-    m_kindCombo = new QComboBox(this);
+    m_kindCombo = new QComboBox(topBar);
     m_kindCombo->addItem(tr("Albums"), QStringLiteral("albums"));
     m_kindCombo->addItem(tr("Playlists"), QStringLiteral("playlists"));
-    m_kindCombo->setFont(topFont);
-    m_kindCombo->setMinimumWidth(110);
+    m_kindCombo->setMinimumWidth(104);
     m_kindCombo->setFixedHeight(controlHeight);
+    m_kindCombo->setAccessibleName(tr("Browse type"));
     topLayout->addWidget(m_kindCombo);
 
-    m_gapAfterKind = new QWidget(this);
-    m_gapAfterKind->setFixedWidth(6);
+    m_gapAfterKind = new QWidget(topBar);
+    m_gapAfterKind->setFixedWidth(2);
     topLayout->addWidget(m_gapAfterKind);
 
-    m_genreLabel = new QLabel(tr("Genre:"), this);
-    m_genreLabel->setFont(topFont);
+    m_genreLabel = new QLabel(tr("Genre:"), topBar);
+    m_genreLabel->setStyleSheet(labelStyle);
     topLayout->addWidget(m_genreLabel);
-    m_genreCombo = new QComboBox(this);
-    m_genreCombo->setFont(topFont);
-    m_genreCombo->setMinimumWidth(180);
+    m_genreCombo = new QComboBox(topBar);
+    m_genreCombo->setMinimumWidth(150);
     m_genreCombo->setFixedHeight(controlHeight);
+    m_genreCombo->setAccessibleName(tr("Genre"));
     topLayout->addWidget(m_genreCombo);
 
-    m_gapAfterGenre = new QWidget(this);
-    m_gapAfterGenre->setFixedWidth(10);
+    m_gapAfterGenre = new QWidget(topBar);
+    m_gapAfterGenre->setFixedWidth(2);
     topLayout->addWidget(m_gapAfterGenre);
 
-    m_typeLabel = new QLabel(tr("Type:"), this);
-    m_typeLabel->setFont(topFont);
+    m_typeLabel = new QLabel(tr("Type:"), topBar);
+    m_typeLabel->setStyleSheet(labelStyle);
     topLayout->addWidget(m_typeLabel);
-    m_typeCombo = new QComboBox(this);
-    m_typeCombo->setFont(topFont);
-    m_typeCombo->setMinimumWidth(180);
+    m_typeCombo = new QComboBox(topBar);
+    m_typeCombo->setMinimumWidth(150);
     m_typeCombo->setFixedHeight(controlHeight);
+    m_typeCombo->setAccessibleName(tr("Browse category"));
     topLayout->addWidget(m_typeCombo);
 
-    m_playlistSearchLabel = new QLabel(tr("Search:"), this);
-    m_playlistSearchLabel->setFont(topFont);
+    m_playlistSearchLabel = new QLabel(tr("Search:"), topBar);
+    m_playlistSearchLabel->setStyleSheet(labelStyle);
     m_playlistSearchLabel->setVisible(false);
     topLayout->addWidget(m_playlistSearchLabel);
 
-    m_playlistSearchBox = new QLineEdit(this);
-    m_playlistSearchBox->setFont(topFont);
+    m_playlistSearchBox = new QLineEdit(topBar);
     m_playlistSearchBox->setPlaceholderText(tr("Search playlists..."));
     m_playlistSearchBox->setClearButtonEnabled(true);
+    m_playlistSearchBox->setAccessibleName(tr("Search playlists"));
     m_playlistSearchBox->setVisible(false);
-    m_playlistSearchBox->setMinimumWidth(220);
+    m_playlistSearchBox->setMinimumWidth(180);
     m_playlistSearchBox->setMaximumWidth(320);
     m_playlistSearchBox->setFixedHeight(controlHeight);
     topLayout->addWidget(m_playlistSearchBox);
 
-    m_playlistSearchBtn = new QPushButton(tr("Go"), this);
-    m_playlistSearchBtn->setFont(topFont);
+    m_playlistSearchBtn = new QPushButton(tr("Search"), topBar);
+    m_playlistSearchBtn->setStyleSheet(AppStyle::controlButtonStyle());
+    m_playlistSearchBtn->setCursor(Qt::PointingHandCursor);
     m_playlistSearchBtn->setVisible(false);
-    m_playlistSearchBtn->setFixedHeight(controlHeight);
     topLayout->addWidget(m_playlistSearchBtn);
 
-    m_deepShuffleBtn = new QPushButton(tr("⇄  Deep Shuffle"), this);
-    m_deepShuffleBtn->setFont(topFont);
+    m_deepShuffleBtn = new QPushButton(tr("⇄  Deep Shuffle"), topBar);
+    m_deepShuffleBtn->setStyleSheet(AppStyle::outlineButtonStyle());
+    m_deepShuffleBtn->setCursor(Qt::PointingHandCursor);
     m_deepShuffleBtn->setVisible(false);
-    m_deepShuffleBtn->setFixedHeight(controlHeight);
     topLayout->addWidget(m_deepShuffleBtn);
 
     topLayout->addStretch();
@@ -132,6 +142,8 @@ GenreBrowserView::GenreBrowserView(QobuzBackend *backend, PlayQueue *queue, QWid
     playlistPageLayout->addWidget(m_playlistList, 1);
 
     m_loadMorePlaylistsBtn = new QPushButton(tr("Load more playlists…"), this);
+    m_loadMorePlaylistsBtn->setStyleSheet(AppStyle::controlButtonStyle());
+    m_loadMorePlaylistsBtn->setCursor(Qt::PointingHandCursor);
     m_loadMorePlaylistsBtn->hide();
     playlistPageLayout->addWidget(m_loadMorePlaylistsBtn);
 
@@ -217,14 +229,34 @@ void GenreBrowserView::setBrowseMode(BrowseMode mode)
     if (m_mode == mode)
         return;
 
+    cancelPendingDeepShuffle();
     m_mode = mode;
     refreshModeUi();
     onSelectionChanged();
 }
 
+void GenreBrowserView::cancelPendingDeepShuffle()
+{
+    m_waitingDeepShuffle = false;
+    m_deepShuffleRequestId = 0;
+    m_collectAlbumsForDeepShuffle = false;
+    if (m_deepShuffleBtn) {
+        m_deepShuffleBtn->setEnabled(true);
+        m_deepShuffleBtn->setText(tr("⇄  Deep Shuffle"));
+    }
+}
+
+void GenreBrowserView::hideEvent(QHideEvent *event)
+{
+    cancelPendingDeepShuffle();
+    QWidget::hideEvent(event);
+}
+
 void GenreBrowserView::refreshModeUi()
 {
     const bool genreMode = (m_mode == BrowseMode::Genres);
+    if (m_pageTitle)
+        m_pageTitle->setText(genreMode ? tr("Browse Genres") : tr("Browse Playlists"));
 
     m_browseLabel->setVisible(genreMode);
     m_kindCombo->setVisible(genreMode);
@@ -382,12 +414,20 @@ void GenreBrowserView::onGenresLoaded(const QJsonObject &result)
 
 void GenreBrowserView::onFeaturedAlbumsLoaded(const QJsonObject &result)
 {
-    m_resultsStack->setCurrentIndex(0);
+    const quint64 requestId = static_cast<quint64>(result["_request_id"].toDouble());
+    if (requestId == 0 || requestId != m_albumPageRequestId)
+        return;
+    if (m_mode != BrowseMode::Genres
+        || m_kindCombo->currentData().toString() != QStringLiteral("albums"))
+        return;
     const QString genreIds = result["genre_ids"].toString();
     const QString type = result["type"].toString();
     const int offset = result["offset"].toInt();
-    if (genreIds != m_lastAlbumGenreIds || type != m_lastAlbumType)
+    if (genreIds != currentGenreIds()
+        || type != m_typeCombo->currentData().toString()
+        || genreIds != m_lastAlbumGenreIds || type != m_lastAlbumType)
         return;
+    m_resultsStack->setCurrentIndex(0);
 
     const QJsonArray items = result["items"].toArray();
     if (offset <= 0)
@@ -422,12 +462,20 @@ void GenreBrowserView::onFeaturedAlbumsLoaded(const QJsonObject &result)
 
 void GenreBrowserView::onFeaturedPlaylistsLoaded(const QJsonObject &result)
 {
-    m_resultsStack->setCurrentIndex(1);
+    const quint64 requestId = static_cast<quint64>(result["_request_id"].toDouble());
+    if (requestId == 0 || requestId != m_playlistPageRequestId)
+        return;
+    if (m_mode != BrowseMode::Genres
+        || m_kindCombo->currentData().toString() != QStringLiteral("playlists"))
+        return;
     const QString genreIds = result["genre_ids"].toString();
     const QString type = result["type"].toString();
     const int offset = result["offset"].toInt();
-    if (genreIds != m_lastPlaylistGenreIds || type != m_lastPlaylistType)
+    if (genreIds != currentGenreIds()
+        || type != m_typeCombo->currentData().toString()
+        || genreIds != m_lastPlaylistGenreIds || type != m_lastPlaylistType)
         return;
+    m_resultsStack->setCurrentIndex(1);
 
     const QJsonArray items = result["items"].toArray();
     setPlaylistItems(items, offset > 0);
@@ -446,12 +494,20 @@ void GenreBrowserView::onFeaturedPlaylistsLoaded(const QJsonObject &result)
 
 void GenreBrowserView::onDiscoverPlaylistsLoaded(const QJsonObject &result)
 {
-    m_resultsStack->setCurrentIndex(1);
+    const quint64 requestId = static_cast<quint64>(result["_request_id"].toDouble());
+    if (requestId == 0 || requestId != m_playlistPageRequestId)
+        return;
+    if (m_mode != BrowseMode::Genres
+        || m_kindCombo->currentData().toString() != QStringLiteral("playlists"))
+        return;
     const QString genreIds = result["genre_ids"].toString();
     const QString tags = result["tags"].toString();
     const int offset = result["offset"].toInt();
-    if (genreIds != m_lastPlaylistGenreIds || tags != m_lastPlaylistTags)
+    if (genreIds != currentGenreIds()
+        || !m_lastPlaylistType.startsWith(QStringLiteral("discover-"))
+        || genreIds != m_lastPlaylistGenreIds || tags != m_lastPlaylistTags)
         return;
+    m_resultsStack->setCurrentIndex(1);
 
     const QJsonArray items = result["items"].toArray();
     setPlaylistItems(items, offset > 0);
@@ -470,11 +526,17 @@ void GenreBrowserView::onDiscoverPlaylistsLoaded(const QJsonObject &result)
 
 void GenreBrowserView::onPlaylistSearchLoaded(const QJsonObject &result)
 {
-    m_resultsStack->setCurrentIndex(1);
+    const quint64 requestId = static_cast<quint64>(result["_request_id"].toDouble());
+    if (requestId == 0 || requestId != m_playlistPageRequestId)
+        return;
+    if (m_mode != BrowseMode::PlaylistSearch)
+        return;
     const QString query = result["query"].toString();
     const int offset = result["offset"].toInt();
-    if (query != m_lastPlaylistQuery)
+    if (query != m_lastPlaylistQuery
+        || query != m_playlistSearchBox->text().trimmed())
         return;
+    m_resultsStack->setCurrentIndex(1);
 
     const QJsonArray items = result["items"].toArray();
     setPlaylistItems(items, offset > 0);
@@ -507,7 +569,7 @@ void GenreBrowserView::onPlaylistSearchLoaded(const QJsonObject &result)
 
 void GenreBrowserView::onSelectionChanged()
 {
-    m_collectAlbumsForDeepShuffle = false;
+    cancelPendingDeepShuffle();
 
     if (m_mode == BrowseMode::PlaylistSearch) {
         m_resultsStack->setCurrentIndex(1);
@@ -519,10 +581,13 @@ void GenreBrowserView::onSelectionChanged()
         m_deepShuffleBtn->setText(tr("⇄  Deep Shuffle"));
         const QString query = m_playlistSearchBox->text().trimmed();
         if (query.size() < 2) {
+            m_playlistPageRequestId = 0;
             m_playlistList->clear();
             m_playlistOffset = 0;
             m_playlistTotal = 0;
             m_loadingPlaylists = false;
+            m_searchViewportFilled = false;
+            m_loadMorePlaylistsBtn->hide();
         } else {
             requestPlaylistsPage(QString(), QStringLiteral("search"), QString(), query, 0, false);
         }
@@ -603,7 +668,8 @@ void GenreBrowserView::requestAlbumsPage(const QString &genreIds, const QString 
     m_lastAlbumGenreIds = genreIds;
     m_lastAlbumType = type;
     m_loadingAlbums = true;
-    m_backend->getFeaturedAlbums(genreIds, type, 50, static_cast<quint32>(offset));
+    m_albumPageRequestId = m_backend->getFeaturedAlbums(
+        genreIds, type, 50, static_cast<quint32>(offset));
 }
 
 void GenreBrowserView::requestPlaylistsPage(const QString &genreIds, const QString &type, const QString &tags, const QString &query, int offset, bool append)
@@ -627,11 +693,14 @@ void GenreBrowserView::requestPlaylistsPage(const QString &genreIds, const QStri
     m_loadingPlaylists = true;
 
     if (type == QStringLiteral("search")) {
-        m_backend->searchPlaylists(query, 25, static_cast<quint32>(offset));
+        m_playlistPageRequestId = m_backend->searchPlaylists(
+            query, 25, static_cast<quint32>(offset));
     } else if (type.startsWith(QStringLiteral("discover-"))) {
-        m_backend->discoverPlaylists(genreIds, tags, 25, static_cast<quint32>(offset));
+        m_playlistPageRequestId = m_backend->discoverPlaylists(
+            genreIds, tags, 25, static_cast<quint32>(offset));
     } else {
-        m_backend->getFeaturedPlaylists(genreIds, type, 25, static_cast<quint32>(offset));
+        m_playlistPageRequestId = m_backend->getFeaturedPlaylists(
+            genreIds, type, 25, static_cast<quint32>(offset));
     }
 }
 
@@ -699,6 +768,10 @@ bool GenreBrowserView::tryHandleDeepShuffleTracks(const QJsonArray &tracks, quin
 {
     if (!m_waitingDeepShuffle || requestId == 0 || requestId != m_deepShuffleRequestId)
         return false;
+    if (!isVisible()) {
+        cancelPendingDeepShuffle();
+        return true;
+    }
 
     m_waitingDeepShuffle = false;
     m_deepShuffleRequestId = 0;
@@ -726,46 +799,57 @@ void GenreBrowserView::onAlbumContextMenu(const QPoint &pos)
         return;
 
     const QString albumId = item->data(1, Qt::UserRole).toString();
+    if (albumId.isEmpty())
+        return;
     const qint64 artistId = item->data(2, Qt::UserRole).toLongLong();
     const QString albumTitle = item->text(1);
     const QString artistName = item->text(2);
+    const bool isFav = m_favAlbumIds.contains(albumId);
 
     QMenu menu(this);
-
     auto *openAlbum = menu.addAction(
-        QIcon(":/res/icons/view-media-album-cover.svg"),
+        QIcon(QStringLiteral(":/res/icons/view-media-album-cover.svg")),
         tr("Open album: %1").arg(QString(albumTitle).replace(QLatin1Char('&'), QStringLiteral("&&"))));
     connect(openAlbum, &QAction::triggered, this, [this, albumId] {
         emit albumSelected(albumId);
     });
 
-    menu.addSeparator();
-    auto *albumNext = menu.addAction(
-        QIcon(":/res/icons/media-skip-forward.svg"), tr("Play album next"));
-    connect(albumNext, &QAction::triggered, this, [this, albumId] {
-        m_albumQueueHelper->request(albumId, AlbumQueueHelper::PlayNext);
-    });
-    auto *albumQueue = menu.addAction(
-        QIcon(":/res/icons/media-playlist-append.svg"), tr("Add album to queue"));
-    connect(albumQueue, &QAction::triggered, this, [this, albumId] {
-        m_albumQueueHelper->request(albumId, AlbumQueueHelper::AddToQueue);
-    });
-
-    menu.addSeparator();
-    auto *addFav = menu.addAction(QIcon(":/res/icons/starred-symbolic.svg"), tr("Add to favorites"));
-    connect(addFav, &QAction::triggered, this, [this, albumId] {
-        m_backend->addFavAlbum(albumId);
-    });
-
     if (artistId > 0) {
-        menu.addSeparator();
         auto *openArtist = menu.addAction(
-            QIcon(":/res/icons/view-media-artist.svg"),
+            QIcon(QStringLiteral(":/res/icons/view-media-artist.svg")),
             tr("Open artist: %1").arg(QString(artistName).replace(QLatin1Char('&'), QStringLiteral("&&"))));
         connect(openArtist, &QAction::triggered, this, [this, artistId] {
             emit artistSelected(artistId);
         });
     }
+
+    menu.addSeparator();
+    auto *albumNext = menu.addAction(
+        QIcon(QStringLiteral(":/res/icons/media-skip-forward.svg")), tr("Play album next"));
+    connect(albumNext, &QAction::triggered, this, [this, albumId] {
+        m_albumQueueHelper->request(albumId, AlbumQueueHelper::PlayNext);
+    });
+    auto *albumQueue = menu.addAction(
+        QIcon(QStringLiteral(":/res/icons/media-playlist-append.svg")), tr("Add album to queue"));
+    connect(albumQueue, &QAction::triggered, this, [this, albumId] {
+        m_albumQueueHelper->request(albumId, AlbumQueueHelper::AddToQueue);
+    });
+
+    menu.addSeparator();
+    auto *favorite = menu.addAction(
+        QIcon(isFav ? QStringLiteral(":/res/icons/non-starred-symbolic.svg")
+                    : QStringLiteral(":/res/icons/starred-symbolic.svg")),
+        isFav ? tr("Remove from favorites") : tr("Add to favorites"));
+    connect(favorite, &QAction::triggered, this, [this, albumId, isFav] {
+        emit albumFavoriteToggled(albumId, !isFav);
+    });
+
+    menu.addSeparator();
+    auto *download = menu.addAction(
+        QIcon(QStringLiteral(":/res/icons/download.svg")), tr("Download album"));
+    connect(download, &QAction::triggered, this, [this, albumId] {
+        emit downloadAlbumRequested(albumId);
+    });
 
     menu.exec(m_albumList->viewport()->mapToGlobal(pos));
 }
