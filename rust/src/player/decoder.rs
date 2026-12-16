@@ -723,12 +723,6 @@ fn play_segmented(
             let frame_samples = decoded.frames() as u64;
             total_samples_decoded += frame_samples;
 
-            let current_session_ms =
-                total_samples_decoded.saturating_mul(1000) / sample_rate as u64;
-            let position_ms = segment_offset_ms + current_session_ms;
-            status.position_ms.store(position_ms, Ordering::Relaxed);
-            status.position_secs.store(position_ms / 1000, Ordering::Relaxed);
-
             let volume = status.volume.load(Ordering::Relaxed) as f32 / 100.0;
             let rg = *status.replaygain_gain.lock().unwrap();
             let gain = (volume * rg).min(1.0);
@@ -749,6 +743,15 @@ fn play_segmented(
             } else {
                 ao.write(decoded, gain, &cancel)?;
             }
+
+            // Keep the reported position at the seek target while discarding
+            // pre-target samples; otherwise the UI jumps back to the segment
+            // start and catches up again.
+            let current_session_ms =
+                total_samples_decoded.saturating_mul(1000) / sample_rate as u64;
+            let position_ms = segment_offset_ms + current_session_ms;
+            status.position_ms.store(position_ms, Ordering::Relaxed);
+            status.position_secs.store(position_ms / 1000, Ordering::Relaxed);
         } // end 'decode
 
         if stopped || interrupted.is_some() || hard_error.is_some() {
@@ -1027,6 +1030,7 @@ fn play_plain(
     let mut stopped = false;
     let mut interrupted: Option<TrackInfo> = None;
     let mut prefetched_next: Option<TrackInfo> = None;
+    let mut pending_seek_target_ms: Option<u64> = None;
 
     'decode: loop {
         loop {
@@ -1089,8 +1093,6 @@ fn play_plain(
                 status.seek_requested.store(false, Ordering::SeqCst);
                 let target_ms = status.seek_target_ms.load(Ordering::Relaxed);
                 let target_secs = target_ms as f64 / 1000.0;
-                status.position_ms.store(target_ms, Ordering::Relaxed);
-                status.position_secs.store(target_ms / 1000, Ordering::Relaxed);
 
                 let seeked = format.seek(
                     SeekMode::Coarse,
@@ -1099,10 +1101,12 @@ fn play_plain(
                         track_id: None,
                     },
                 );
-                if let Ok(s) = seeked {
-                    let actual_ms = s.actual_ts.saturating_mul(1000) / sample_rate as u64;
-                    status.position_ms.store(actual_ms, Ordering::Relaxed);
-                    status.position_secs.store(actual_ms / 1000, Ordering::Relaxed);
+                if seeked.is_ok() {
+                    // Hold the UI at the requested target until decoded
+                    // packets reach it again.
+                    status.position_ms.store(target_ms, Ordering::Relaxed);
+                    status.position_secs.store(target_ms / 1000, Ordering::Relaxed);
+                    pending_seek_target_ms = Some(target_ms);
                 }
                 decoder.reset();
                 // Just completed a seek. We must continue 'decode loop, which starts by checking events!
@@ -1128,8 +1132,18 @@ fn play_plain(
         if let Some(position_ms) =
             packet.ts().checked_mul(1000).map(|ms| ms / sample_rate as u64)
         {
-            status.position_ms.store(position_ms, Ordering::Relaxed);
-            status.position_secs.store(position_ms / 1000, Ordering::Relaxed);
+            let reached_target = match pending_seek_target_ms {
+                Some(target) if position_ms < target => false,
+                Some(_) => {
+                    pending_seek_target_ms = None;
+                    true
+                }
+                None => true,
+            };
+            if reached_target {
+                status.position_ms.store(position_ms, Ordering::Relaxed);
+                status.position_secs.store(position_ms / 1000, Ordering::Relaxed);
+            }
         }
 
         if let Ok(decoded) = decoder.decode(&packet) {
