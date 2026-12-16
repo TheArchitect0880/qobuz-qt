@@ -171,7 +171,12 @@ elseif (APPLE)
     find_library(COREFOUNDATION CoreFoundation)
     target_link_libraries(qobuz-qt PRIVATE ${COREAUDIO} ${AUDIOTOOLBOX} ${SECURITY} ${COREFOUNDATION})
 elseif (WIN32)
-    target_link_libraries(qobuz-qt PRIVATE ws2_32 userenv bcrypt advapi32 ntdll ole32)
+    # propsys/runtimeobject/oleaut32 resolve Windows Runtime + VARIANT/PROPVARIANT
+    # imports used by the Rust staticlib (windows-core via cpal). Native link
+    # directives from a Rust staticlib are not propagated to MSVC's linker.
+    target_link_libraries(qobuz-qt PRIVATE
+        ws2_32 userenv bcrypt advapi32 ntdll ole32 oleaut32 propsys runtimeobject
+    )
 endif ()
 
 # Compiler warnings + hardening
