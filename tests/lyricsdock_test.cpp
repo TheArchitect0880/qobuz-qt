@@ -13,6 +13,8 @@ int failures = 0;
 int lyricRequests = 0;
 qint64 lastRequestedTrack = 0;
 quint64 nextRequestId = 1;
+quint64 lastSeekMs = 0;
+quint64 currentPositionMs = 0;
 
 void check(bool condition, const char *message)
 {
@@ -65,6 +67,16 @@ quint64 QobuzBackend::position() const
     return 0;
 }
 
+void QobuzBackend::seekMs(quint64 positionMs)
+{
+    lastSeekMs = positionMs;
+}
+
+quint64 QobuzBackend::positionMs() const
+{
+    return currentPositionMs;
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
@@ -93,10 +105,15 @@ int main(int argc, char **argv)
     pump();
     check(view && view->isSynced() && view->lineCount() == 2,
           "loaded synced lyrics render in the dock");
+    currentPositionMs = 6250;
     emit backend.positionChanged(6, 30);
     pump();
     check(view && view->activeLineIndex() == 1,
           "playback position updates the highlighted lyric line");
+    emit view->seekRequested(5250);
+    pump();
+    check(lastSeekMs == 5250,
+          "clicking a synced lyric seeks to its start position in milliseconds");
 
     dock.hide();
     pump();

@@ -1880,8 +1880,18 @@ pub unsafe extern "C" fn qobuz_backend_seek(ptr: *mut Backend, position_secs: u6
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_seek_ms(ptr: *mut Backend, position_ms: u64) {
+    (*ptr).0.player.seek_ms(position_ms);
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_get_position(ptr: *const Backend) -> u64 {
     (*ptr).0.player.status.get_position()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_get_position_ms(ptr: *const Backend) -> u64 {
+    (*ptr).0.player.status.get_position_ms()
 }
 
 #[no_mangle]

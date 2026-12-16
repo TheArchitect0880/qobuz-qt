@@ -52,13 +52,14 @@ pub enum PlayerState {
 pub struct PlayerStatus {
     pub state: Arc<std::sync::Mutex<PlayerState>>,
     pub position_secs: Arc<AtomicU64>,
+    pub position_ms: Arc<AtomicU64>,
     pub duration_secs: Arc<AtomicU64>,
     pub volume: Arc<AtomicU8>,
     pub current_track: Arc<std::sync::Mutex<Option<TrackDto>>>,
     pub track_finished: Arc<AtomicBool>,
     pub track_transitioned: Arc<AtomicBool>,
     pub seek_requested: Arc<AtomicBool>,
-    pub seek_target_secs: Arc<AtomicU64>,
+    pub seek_target_ms: Arc<AtomicU64>,
     pub replaygain_gain: Arc<std::sync::Mutex<f32>>,
     pub gapless: Arc<AtomicBool>,
     pub prefetch_generation: Arc<AtomicU64>,
@@ -69,13 +70,14 @@ impl PlayerStatus {
         Self {
             state: Arc::new(std::sync::Mutex::new(PlayerState::Idle)),
             position_secs: Arc::new(AtomicU64::new(0)),
+            position_ms: Arc::new(AtomicU64::new(0)),
             duration_secs: Arc::new(AtomicU64::new(0)),
             volume: Arc::new(AtomicU8::new(80)),
             current_track: Arc::new(std::sync::Mutex::new(None)),
             track_finished: Arc::new(AtomicBool::new(false)),
             track_transitioned: Arc::new(AtomicBool::new(false)),
             seek_requested: Arc::new(AtomicBool::new(false)),
-            seek_target_secs: Arc::new(AtomicU64::new(0)),
+            seek_target_ms: Arc::new(AtomicU64::new(0)),
             replaygain_gain: Arc::new(std::sync::Mutex::new(1.0)),
             gapless: Arc::new(AtomicBool::new(false)),
             prefetch_generation: Arc::new(AtomicU64::new(0)),
@@ -87,6 +89,9 @@ impl PlayerStatus {
     }
     pub fn get_position(&self) -> u64 {
         self.position_secs.load(Ordering::Relaxed)
+    }
+    pub fn get_position_ms(&self) -> u64 {
+        self.position_ms.load(Ordering::Relaxed)
     }
     pub fn get_duration(&self) -> u64 {
         self.duration_secs.load(Ordering::Relaxed)
@@ -187,7 +192,10 @@ impl Player {
         self.send(PlayerCommand::SetVolume(vol));
     }
     pub fn seek(&self, secs: u64) {
-        self.status.seek_target_secs.store(secs, Ordering::Relaxed);
+        self.seek_ms(secs.saturating_mul(1000));
+    }
+    pub fn seek_ms(&self, ms: u64) {
+        self.status.seek_target_ms.store(ms, Ordering::Relaxed);
         self.status.seek_requested.store(true, Ordering::SeqCst);
     }
 }
@@ -227,6 +235,7 @@ fn player_loop(
                         *status.state.lock().unwrap() = PlayerState::Idle;
                         *status.current_track.lock().unwrap() = None;
                         status.position_secs.store(0, Ordering::Relaxed);
+                        status.position_ms.store(0, Ordering::Relaxed);
                         status.duration_secs.store(0, Ordering::Relaxed);
                     }
                     Ok(PlayerCommand::SetVolume(v)) => {
@@ -254,6 +263,7 @@ fn player_loop(
             status.duration_secs.store(0, Ordering::Relaxed);
         }
         status.position_secs.store(0, Ordering::Relaxed);
+        status.position_ms.store(0, Ordering::Relaxed);
         status.track_finished.store(false, Ordering::SeqCst);
         status.track_transitioned.store(false, Ordering::SeqCst);
         paused.store(false, Ordering::SeqCst);
@@ -280,6 +290,7 @@ fn player_loop(
                 sink.emit_finished(request_id, track_id, "interrupted", None);
                 next_info = Some(next);
                 status.position_secs.store(0, Ordering::Relaxed);
+                status.position_ms.store(0, Ordering::Relaxed);
             }
             Ok(PlaybackEnd::Stopped) => {
                 sink.emit_finished(request_id, track_id, "stopped", None);
@@ -287,6 +298,7 @@ fn player_loop(
                 *status.state.lock().unwrap() = PlayerState::Idle;
                 *status.current_track.lock().unwrap() = None;
                 status.position_secs.store(0, Ordering::Relaxed);
+                status.position_ms.store(0, Ordering::Relaxed);
                 status.duration_secs.store(0, Ordering::Relaxed);
                 sink.emit_state("idle");
             }

@@ -3,6 +3,10 @@
 
 #include <QApplication>
 #include <QCoreApplication>
+#include <QMouseEvent>
+#include <QTextBlock>
+#include <QTextCursor>
+#include <QTextDocument>
 #include <cstdio>
 
 namespace
@@ -87,12 +91,43 @@ int main(int argc, char **argv)
     check(view.activeLineIndex() == -1,
           "seeking before the first line clears the active line");
 
+    qint64 requestedSeekMs = -1;
+    QObject::connect(&view, &LyricsView::seekRequested,
+                     [&](qint64 positionMs) { requestedSeekMs = positionMs; });
+    const QTextBlock secondBlock = view.document()->findBlockByNumber(1);
+    const QPoint clickPos = view.cursorRect(QTextCursor(secondBlock)).center();
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(clickPos),
+                      QPointF(view.viewport()->mapToGlobal(clickPos)),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(clickPos),
+                        QPointF(view.viewport()->mapToGlobal(clickPos)),
+                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(view.viewport(), &press);
+    QCoreApplication::sendEvent(view.viewport(), &release);
+    pump();
+    check(requestedSeekMs == 5000,
+          "clicking a synced lyric requests a seek to its start time");
+
+    requestedSeekMs = -1;
     view.setLyrics(QStringLiteral("Plain lyrics\nSecond line"));
     check(!view.isSynced() && view.lineCount() == 2,
           "plain lyrics display as non-synced lines");
     view.setPositionMs(6000);
     check(view.activeLineIndex() == -1,
           "plain lyrics do not highlight timed lines");
+    const QTextBlock plainBlock = view.document()->findBlockByNumber(1);
+    const QPoint plainClick = view.cursorRect(QTextCursor(plainBlock)).center();
+    QMouseEvent plainPress(QEvent::MouseButtonPress, QPointF(plainClick),
+                           QPointF(view.viewport()->mapToGlobal(plainClick)),
+                           Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent plainRelease(QEvent::MouseButtonRelease, QPointF(plainClick),
+                             QPointF(view.viewport()->mapToGlobal(plainClick)),
+                             Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(view.viewport(), &plainPress);
+    QCoreApplication::sendEvent(view.viewport(), &plainRelease);
+    pump();
+    check(requestedSeekMs == -1,
+          "clicking plain lyrics does not seek");
 
     if (failures > 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

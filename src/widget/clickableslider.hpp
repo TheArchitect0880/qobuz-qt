@@ -4,7 +4,7 @@
 #include <QMouseEvent>
 #include <QKeyEvent>
 
-/// A QSlider that jumps to the clicked position instead of only moving one step.
+/// A QSlider that jumps directly to the clicked position and supports drag.
 class ClickableSlider : public QSlider
 {
     Q_OBJECT
@@ -16,26 +16,44 @@ public:
 protected:
     void mousePressEvent(QMouseEvent *event) override
     {
-        if (event->button() == Qt::LeftButton) {
-            // Jump the handle to the clicked position first so Qt's own
-            // press handler sees the click "on" the handle and starts drag.
-            const int val = posToValue(event->pos());
+        if (event->button() == Qt::LeftButton && isEnabled()) {
+            m_dragging = true;
+            setFocus(Qt::MouseFocusReason);
+            const int val = posToValue(event->position().toPoint());
+            setSliderDown(true);
             setSliderPosition(val);
-            emit sliderMoved(val);
+            setValue(val);
+            event->accept();
+            return;
         }
-        // Always forward so the slider enters drag mode normally.
         QSlider::mousePressEvent(event);
     }
 
     void mouseMoveEvent(QMouseEvent *event) override
     {
-        // During a drag, keep snapping to cursor position.
-        if (event->buttons() & Qt::LeftButton) {
-            const int val = posToValue(event->pos());
+        if (m_dragging && (event->buttons() & Qt::LeftButton)) {
+            const int val = posToValue(event->position().toPoint());
             setSliderPosition(val);
+            setValue(val);
             emit sliderMoved(val);
+            event->accept();
+            return;
         }
         QSlider::mouseMoveEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (m_dragging && event->button() == Qt::LeftButton) {
+            const int val = posToValue(event->position().toPoint());
+            setSliderPosition(val);
+            setValue(val);
+            m_dragging = false;
+            setSliderDown(false);
+            event->accept();
+            return;
+        }
+        QSlider::mouseReleaseEvent(event);
     }
 
     void keyPressEvent(QKeyEvent *event) override
@@ -59,6 +77,8 @@ protected:
     }
 
 private:
+    bool m_dragging = false;
+
     int posToValue(const QPoint &pos) const
     {
         const int span  = orientation() == Qt::Horizontal ? width() : height();

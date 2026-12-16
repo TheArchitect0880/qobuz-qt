@@ -1,6 +1,7 @@
 #include "lyricsview.hpp"
 
 #include <QFont>
+#include <QMouseEvent>
 #include <QScrollBar>
 #include <QTextBlock>
 #include <QTextCursor>
@@ -145,4 +146,18 @@ void LyricsView::scrollToLine(int index)
     const int delta = rect.center().y() - viewport()->height() / 2;
     if (qAbs(delta) > rect.height() / 2)
         bar->setValue(qBound(bar->minimum(), bar->value() + delta, bar->maximum()));
+}
+
+void LyricsView::mouseReleaseEvent(QMouseEvent *event)
+{
+    QTextBrowser::mouseReleaseEvent(event);
+    if (!m_synced || event->button() != Qt::LeftButton)
+        return;
+    const QTextCursor cursor = cursorForPosition(event->position().toPoint());
+    const int index = cursor.blockNumber();
+    if (index < 0 || index >= m_lines.size())
+        return;
+    const LyricsParser::Line &line = m_lines.at(index);
+    if (line.timeMs >= 0 && !line.text.trimmed().isEmpty())
+        emit seekRequested(line.timeMs);
 }

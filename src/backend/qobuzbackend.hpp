@@ -113,8 +113,10 @@ public:
     void stop();
     void setVolume(int volume);
     void seek(quint64 positionSecs);
+    void seekMs(quint64 positionMs);
 
     quint64 position() const;
+    quint64 positionMs() const;
     quint64 duration() const;
     int     volume() const;
     /// 1 = playing, 2 = paused, 0 = idle

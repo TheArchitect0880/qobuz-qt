@@ -5,6 +5,8 @@
 #include <QTextBrowser>
 #include <QVector>
 
+class QMouseEvent;
+
 /// Read-only lyrics display with timed-line highlighting for LRC lyrics.
 class LyricsView : public QTextBrowser
 {
@@ -20,6 +22,12 @@ public:
     bool isSynced() const { return m_synced; }
     int activeLineIndex() const { return m_activeLine; }
     int lineCount() const { return m_lines.size(); }
+
+signals:
+    void seekRequested(qint64 positionMs);
+
+protected:
+    void mouseReleaseEvent(QMouseEvent *event) override;
 
 private:
     QVector<LyricsParser::Line> m_lines;

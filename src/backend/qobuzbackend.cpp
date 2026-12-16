@@ -487,7 +487,13 @@ void QobuzBackend::seek(quint64 positionSecs)
     qobuz_backend_seek(m_backend, positionSecs);
 }
 
+void QobuzBackend::seekMs(quint64 positionMs)
+{
+    qobuz_backend_seek_ms(m_backend, positionMs);
+}
+
 quint64 QobuzBackend::position() const { return qobuz_backend_get_position(m_backend); }
+quint64 QobuzBackend::positionMs() const { return qobuz_backend_get_position_ms(m_backend); }
 quint64 QobuzBackend::duration() const { return qobuz_backend_get_duration(m_backend); }
 int     QobuzBackend::volume()   const { return qobuz_backend_get_volume(m_backend); }
 int     QobuzBackend::state()    const { return qobuz_backend_get_state(m_backend); }

@@ -170,6 +170,17 @@ set_tests_properties(lyrics_test PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
+add_executable(slider_test
+    tests/slider_test.cpp
+    src/widget/clickableslider.hpp
+)
+target_include_directories(slider_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(slider_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
+add_test(NAME slider_test COMMAND slider_test)
+set_tests_properties(slider_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+)
+
 add_executable(lyricsdock_test
     tests/lyricsdock_test.cpp
     src/backend/qobuzbackend.hpp

@@ -581,11 +581,13 @@ fn play_segmented(
         }
 
         let mut samples_to_skip = skip_samples * channels as u64;
-        let segment_offset_secs =
-            ((start_segment.saturating_sub(1)) as f64 * segment_duration_secs).round() as u64;
+        let segment_offset_ms = ((start_segment.saturating_sub(1)) as f64
+            * segment_duration_secs
+            * 1000.0)
+            .round() as u64;
         eprintln!(
-            "[seg] segment_offset_secs={}, samples_to_skip={}",
-            segment_offset_secs, samples_to_skip
+            "[seg] segment_offset_ms={}, samples_to_skip={}",
+            segment_offset_ms, samples_to_skip
         );
         let mut total_samples_decoded: u64 = 0;
 
@@ -649,10 +651,12 @@ fn play_segmented(
                 // 2. Process Seeks
                 if status.seek_requested.load(Ordering::SeqCst) {
                     status.seek_requested.store(false, Ordering::SeqCst);
-                    let target_secs = status.seek_target_secs.load(Ordering::Relaxed) as f64;
+                    let target_ms = status.seek_target_ms.load(Ordering::Relaxed);
+                    let target_secs = target_ms as f64 / 1000.0;
+                    status.position_ms.store(target_ms, Ordering::Relaxed);
                     status
                         .position_secs
-                        .store(target_secs as u64, Ordering::Relaxed);
+                        .store(target_ms / 1000, Ordering::Relaxed);
 
                     eprintln!(
                         "[seg] seek requested: {}s, segment_duration={}s, n_segments={}",
@@ -719,11 +723,11 @@ fn play_segmented(
             let frame_samples = decoded.frames() as u64;
             total_samples_decoded += frame_samples;
 
-            let current_session_secs = total_samples_decoded / sample_rate as u64;
-            status.position_secs.store(
-                segment_offset_secs + current_session_secs,
-                Ordering::Relaxed,
-            );
+            let current_session_ms =
+                total_samples_decoded.saturating_mul(1000) / sample_rate as u64;
+            let position_ms = segment_offset_ms + current_session_ms;
+            status.position_ms.store(position_ms, Ordering::Relaxed);
+            status.position_secs.store(position_ms / 1000, Ordering::Relaxed);
 
             let volume = status.volume.load(Ordering::Relaxed) as f32 / 100.0;
             let rg = *status.replaygain_gain.lock().unwrap();
@@ -1083,19 +1087,22 @@ fn play_plain(
 
             if status.seek_requested.load(Ordering::SeqCst) {
                 status.seek_requested.store(false, Ordering::SeqCst);
-                let target = status.seek_target_secs.load(Ordering::Relaxed);
-                status.position_secs.store(target, Ordering::Relaxed);
+                let target_ms = status.seek_target_ms.load(Ordering::Relaxed);
+                let target_secs = target_ms as f64 / 1000.0;
+                status.position_ms.store(target_ms, Ordering::Relaxed);
+                status.position_secs.store(target_ms / 1000, Ordering::Relaxed);
 
                 let seeked = format.seek(
                     SeekMode::Coarse,
                     SeekTo::Time {
-                        time: Time::from(target),
+                        time: Time::from(target_secs),
                         track_id: None,
                     },
                 );
                 if let Ok(s) = seeked {
-                    let actual = s.actual_ts / sample_rate as u64;
-                    status.position_secs.store(actual, Ordering::Relaxed);
+                    let actual_ms = s.actual_ts.saturating_mul(1000) / sample_rate as u64;
+                    status.position_ms.store(actual_ms, Ordering::Relaxed);
+                    status.position_secs.store(actual_ms / 1000, Ordering::Relaxed);
                 }
                 decoder.reset();
                 // Just completed a seek. We must continue 'decode loop, which starts by checking events!
@@ -1118,8 +1125,11 @@ fn play_plain(
         if packet.track_id() != track_id {
             continue;
         }
-        if let Some(ts) = packet.ts().checked_div(sample_rate as u64) {
-            status.position_secs.store(ts, Ordering::Relaxed);
+        if let Some(position_ms) =
+            packet.ts().checked_mul(1000).map(|ms| ms / sample_rate as u64)
+        {
+            status.position_ms.store(position_ms, Ordering::Relaxed);
+            status.position_secs.store(position_ms / 1000, Ordering::Relaxed);
         }
 
         if let Ok(decoded) = decoder.decode(&packet) {

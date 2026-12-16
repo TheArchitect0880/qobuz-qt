@@ -42,6 +42,11 @@ LyricsDock::LyricsDock(QobuzBackend *backend, QWidget *parent)
             this, &LyricsDock::onLyricsLoaded);
     connect(m_backend, &QobuzBackend::trackLyricsFailed,
             this, &LyricsDock::onLyricsFailed);
+    connect(m_view, &LyricsView::seekRequested, this, [this](qint64 positionMs) {
+        if (!m_backend)
+            return;
+        m_backend->seekMs(static_cast<quint64>(qMax<qint64>(0, positionMs)));
+    });
     connect(this, &QDockWidget::visibilityChanged,
             this, &LyricsDock::onVisibilityChanged);
 }
@@ -101,8 +106,12 @@ void LyricsDock::onTrackChanged(const QJsonObject &track)
 void LyricsDock::onPositionChanged(quint64 position, quint64 duration)
 {
     Q_UNUSED(duration);
-    if (isVisible())
-        m_view->setPositionMs(static_cast<qint64>(position) * 1000);
+    if (isVisible()) {
+        const quint64 positionMs = m_backend
+            ? m_backend->positionMs()
+            : position * 1000;
+        m_view->setPositionMs(static_cast<qint64>(positionMs));
+    }
 }
 
 void LyricsDock::onVisibilityChanged(bool visible)
@@ -141,8 +150,8 @@ void LyricsDock::showCachedLyrics(qint64 trackId)
         return;
     }
     m_view->setLyrics(lyrics);
-    const quint64 position = m_backend ? m_backend->position() : 0;
-    m_view->setPositionMs(static_cast<qint64>(position) * 1000);
+    const quint64 positionMs = m_backend ? m_backend->positionMs() : 0;
+    m_view->setPositionMs(static_cast<qint64>(positionMs));
 }
 
 void LyricsDock::onLyricsLoaded(qint64 trackId, const QString &lyrics, quint64 requestId)
