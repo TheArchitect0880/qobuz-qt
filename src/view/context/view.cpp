@@ -1,5 +1,4 @@
 #include "view.hpp"
-#include "lyricsview.hpp"
 #include "../../util/album.hpp"
 #include "../../util/artworkcache.hpp"
 #include "../../util/style.hpp"
@@ -131,7 +130,7 @@ View::View(QobuzBackend *backend, QWidget *parent)
             emit favTrackRequested(trackId);
     });
 
-    // Synced lyrics toggle and display (off by default; fetches only while open).
+    // Toggles the dedicated Lyrics dock; lyrics are fetched only while it is visible.
     m_lyricsBtn = new QPushButton(tr("♪  Lyrics"), container);
     m_lyricsBtn->setCheckable(true);
     m_lyricsBtn->setFixedHeight(28);
@@ -141,18 +140,10 @@ View::View(QobuzBackend *backend, QWidget *parent)
     layout->addWidget(m_lyricsBtn, 0, Qt::AlignCenter);
     connect(m_lyricsBtn, &QPushButton::toggled, this, &View::onLyricsToggled);
 
-    m_lyricsView = new LyricsView(container);
-    m_lyricsView->setMinimumHeight(90);
-    m_lyricsView->setMaximumHeight(230);
-    m_lyricsView->hide();
-    layout->addWidget(m_lyricsView);
     layout->addStretch();
     setWidget(container);
 
     connect(m_backend, &QobuzBackend::trackChanged, this, &View::onTrackChanged);
-    connect(m_backend, &QobuzBackend::positionChanged, this, &View::onPositionChanged);
-    connect(m_backend, &QobuzBackend::trackLyricsLoaded, this, &View::onTrackLyricsLoaded);
-    connect(m_backend, &QobuzBackend::trackLyricsFailed, this, &View::onTrackLyricsFailed);
 }
 
 void View::clearTrack()
@@ -172,17 +163,16 @@ void View::clearTrack()
     m_currentArtUrl.clear();
     m_albumArt->setPixmap(QPixmap());
 
-    m_lyricsRequestId = 0;
-    m_lyricsTrackId = 0;
-    m_lyricsCache.clear();
-    {
-        const QSignalBlocker blocker(m_lyricsBtn);
-        m_lyricsBtn->setChecked(false);
-    }
-    m_lyricsBtn->setStyleSheet(AppStyle::neutralButtonStyle());
+    setLyricsVisible(false);
     m_lyricsBtn->hide();
-    m_lyricsView->hide();
-    m_lyricsView->clear();
+}
+
+void View::setLyricsVisible(bool visible)
+{
+    const QSignalBlocker blocker(m_lyricsBtn);
+    m_lyricsBtn->setChecked(visible);
+    m_lyricsBtn->setStyleSheet(visible ? AppStyle::favoriteActiveButtonStyle()
+                                       : AppStyle::neutralButtonStyle());
 }
 
 void View::onTrackChanged(const QJsonObject &track)
@@ -254,99 +244,14 @@ void View::onTrackChanged(const QJsonObject &track)
         }
     }
 
-    const bool hasTrack = trackId > 0;
-    m_lyricsBtn->setVisible(hasTrack);
-    if (!hasTrack) {
-        m_lyricsRequestId = 0;
-        m_lyricsTrackId = 0;
-        {
-            const QSignalBlocker blocker(m_lyricsBtn);
-            m_lyricsBtn->setChecked(false);
-        }
-        m_lyricsBtn->setStyleSheet(AppStyle::neutralButtonStyle());
-        m_lyricsView->hide();
-        return;
-    }
-    if (m_lyricsBtn->isChecked()) {
-        m_lyricsView->show();
-        const bool samePending = trackId == m_lyricsTrackId && m_lyricsRequestId != 0;
-        if (!samePending)
-            requestLyricsForTrack(trackId);
-    }
-}
-
-qint64 View::currentTrackId() const
-{
-    return static_cast<qint64>(m_currentTrack["id"].toDouble());
-}
-
-void View::onPositionChanged(quint64 position, quint64 duration)
-{
-    Q_UNUSED(duration);
-    if (m_lyricsBtn->isChecked() && m_lyricsView->isVisible())
-        m_lyricsView->setPositionMs(static_cast<qint64>(position) * 1000);
+    m_lyricsBtn->setVisible(trackId > 0);
 }
 
 void View::onLyricsToggled(bool enabled)
 {
     m_lyricsBtn->setStyleSheet(enabled ? AppStyle::favoriteActiveButtonStyle()
                                        : AppStyle::neutralButtonStyle());
-    if (!enabled) {
-        m_lyricsRequestId = 0;
-        m_lyricsView->hide();
-        return;
-    }
-    m_lyricsView->show();
-    const qint64 trackId = currentTrackId();
-    if (trackId > 0)
-        requestLyricsForTrack(trackId);
-}
-
-void View::requestLyricsForTrack(qint64 trackId)
-{
-    m_lyricsTrackId = trackId;
-    if (m_lyricsCache.contains(trackId)) {
-        m_lyricsRequestId = 0;
-        showCachedLyrics(trackId);
-        return;
-    }
-    if (!m_backend)
-        return;
-    m_lyricsView->showStatus(tr("Loading lyrics…"));
-    m_lyricsRequestId = m_backend->getTrackLyrics(trackId);
-}
-
-void View::showCachedLyrics(qint64 trackId)
-{
-    const QString lyrics = m_lyricsCache.value(trackId);
-    if (lyrics.trimmed().isEmpty()) {
-        m_lyricsView->showStatus(tr("No lyrics available for this track."));
-        return;
-    }
-    m_lyricsView->setLyrics(lyrics);
-    const quint64 position = m_backend ? m_backend->position() : 0;
-    m_lyricsView->setPositionMs(static_cast<qint64>(position) * 1000);
-}
-
-void View::onTrackLyricsLoaded(qint64 trackId, const QString &lyrics, quint64 requestId)
-{
-    if (requestId == 0 || requestId != m_lyricsRequestId)
-        return;
-    if (!m_lyricsBtn->isChecked() || trackId != currentTrackId())
-        return;
-    m_lyricsRequestId = 0;
-    m_lyricsCache.insert(trackId, lyrics);
-    showCachedLyrics(trackId);
-}
-
-void View::onTrackLyricsFailed(qint64 trackId, const QString &error, quint64 requestId)
-{
-    if (requestId == 0 || requestId != m_lyricsRequestId)
-        return;
-    if (!m_lyricsBtn->isChecked() || trackId != currentTrackId())
-        return;
-    m_lyricsRequestId = 0;
-    m_lyricsView->showStatus(tr("Couldn't load lyrics: %1").arg(error), true);
+    emit lyricsVisibilityRequested(enabled);
 }
 
 void View::updateFavButton()

@@ -26,6 +26,7 @@
 #include <utility>
 
 class Mpris;
+class LyricsDock;
 class QCloseEvent;
 class QEvent;
 class QAction;
@@ -132,6 +133,7 @@ private:
     List::Library   *m_library     = nullptr;
     Context::View   *m_contextView = nullptr;
     QueuePanel      *m_queuePanel  = nullptr;
+    LyricsDock      *m_lyricsDock  = nullptr;
     TransfersPanel  *m_transfersPanel = nullptr;
     SidePanel::View *m_sidePanel   = nullptr;
     QDockWidget     *m_libraryDock = nullptr;

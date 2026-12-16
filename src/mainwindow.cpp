@@ -3,6 +3,7 @@
 #include "dialog/settings.hpp"
 #include "util/settings.hpp"
 #include "util/icon.hpp"
+#include "view/lyricsdock.hpp"
 
 #ifdef USE_DBUS
 #include "backend/mpris.hpp"
@@ -129,6 +130,17 @@ void MainWindow::setupDocks()
     m_queuePanel->hide();
     addDockWidget(Qt::RightDockWidgetArea, m_queuePanel);
 
+    // ---- Lyrics pane (right, tabbed with Queue, hidden by default) ----
+    m_lyricsDock = new LyricsDock(m_backend, this);
+    m_lyricsDock->hide();
+    addDockWidget(Qt::RightDockWidgetArea, m_lyricsDock);
+    tabifyDockWidget(m_queuePanel, m_lyricsDock);
+    connect(m_lyricsDock, &QDockWidget::visibilityChanged, this,
+            [this](bool visible) {
+        if (m_contextView)
+            m_contextView->setLyricsVisible(visible);
+    });
+
     m_transfersPanel = new TransfersPanel(this);
     m_transfersPanel->hide();
     addDockWidget(Qt::RightDockWidgetArea, m_transfersPanel);
@@ -148,6 +160,7 @@ QVector<QDockWidget *> MainWindow::layoutDocks() const
         m_libraryDock,
         m_contextView,
         m_queuePanel,
+        m_lyricsDock,
         m_transfersPanel,
         m_sidePanel,
     };
@@ -747,6 +760,18 @@ void MainWindow::connectContentSignals()
             this, [this](qint64 trackId) { setTrackFavorite(trackId, true); });
     connect(m_contextView, &Context::View::unfavTrackRequested,
             this, [this](qint64 trackId) { setTrackFavorite(trackId, false); });
+    connect(m_contextView, &Context::View::lyricsVisibilityRequested,
+            this, [this](bool visible) {
+        if (!m_lyricsDock)
+            return;
+        if (visible) {
+            m_lyricsDock->show();
+            m_lyricsDock->raise();
+        } else {
+            m_lyricsDock->hide();
+        }
+        m_contextView->setLyricsVisible(m_lyricsDock->isVisible());
+    });
 
     // ---- Queue panel ----
     connect(m_playbackController, &PlaybackController::playbackRequested,
@@ -827,6 +852,7 @@ void MainWindow::setupMenuBar()
     viewMenu->addAction(m_libraryDock->toggleViewAction());
     viewMenu->addAction(m_contextView->toggleViewAction());
     viewMenu->addAction(m_queuePanel->toggleViewAction());
+    viewMenu->addAction(m_lyricsDock->toggleViewAction());
     viewMenu->addAction(m_transfersPanel->toggleViewAction());
     viewMenu->addAction(m_sidePanel->toggleViewAction());
     viewMenu->addSeparator();
@@ -1054,6 +1080,10 @@ void MainWindow::clearUserData()
     m_queuePanel->setFavTrackIds({});
     m_contextView->setFavTrackIds({});
     m_contextView->clearTrack();
+    if (m_lyricsDock) {
+        m_lyricsDock->hide();
+        m_lyricsDock->clear();
+    }
     m_content->tracksList()->setFavTrackIds({});
     m_content->artistView()->setFavTrackIds({});
     m_content->artistView()->setPlayingTrackId(0);

@@ -29,6 +29,8 @@ target_sources(qobuz-qt PRIVATE
     view/context/lyricsview.cpp
     view/queuepanel.hpp
     view/queuepanel.cpp
+    view/lyricsdock.hpp
+    view/lyricsdock.cpp
     view/albumlistview.hpp
     view/albumgridview.hpp
     view/albumgridview.cpp
