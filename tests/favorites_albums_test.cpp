@@ -1,4 +1,5 @@
 #include "backend/qobuzbackend.hpp"
+#include "util/clipboard.hpp"
 #include "util/settings.hpp"
 #include "view/favalbumsview.hpp"
 
@@ -126,6 +127,17 @@ int main(int argc, char **argv)
         check(loadMoreRequests == 1 && lastOffset == 70,
               "scrolling the favorite albums list near the bottom requests the next page");
     }
+
+    check(AlbumInfo::webUrl(QStringLiteral("abc123"))
+              == QStringLiteral("https://open.qobuz.com/album/abc123"),
+          "album ids produce the public Qobuz album URL");
+    check(AlbumInfo::webUrl(QString()).isEmpty(),
+          "an empty album id produces no URL");
+    Clipboard::copyAlbumUrl(QStringLiteral("abc123"));
+    check(QGuiApplication::clipboard()
+              && QGuiApplication::clipboard()->text()
+                  == QStringLiteral("https://open.qobuz.com/album/abc123"),
+          "copying an album link writes the URL to the clipboard");
 
     if (failures > 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

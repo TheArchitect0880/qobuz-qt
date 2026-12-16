@@ -2,6 +2,7 @@
 #include "albumgridview.hpp"
 #include "../util/album.hpp"
 #include "../util/albumqueuehelper.hpp"
+#include "../util/clipboard.hpp"
 #include "../util/pagination.hpp"
 #include "../util/settings.hpp"
 #include "../util/style.hpp"
@@ -587,6 +588,12 @@ void FavoriteAlbumsView::showContextMenu(const QString &albumId, const QPoint &g
             emit artistSelected(artistId);
         });
     }
+
+    auto *copyLink = menu.addAction(
+        QIcon(QStringLiteral(":/res/icons/edit-copy.svg")), tr("Copy album link"));
+    connect(copyLink, &QAction::triggered, this, [albumId] {
+        Clipboard::copyAlbumUrl(albumId);
+    });
 
     menu.addSeparator();
     auto *playNext = menu.addAction(

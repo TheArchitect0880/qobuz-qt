@@ -1,5 +1,6 @@
 #include "view.hpp"
 #include "../../util/album.hpp"
+#include "../../util/clipboard.hpp"
 #include "../../util/colors.hpp"
 #include "../../util/trackinfo.hpp"
 
@@ -492,6 +493,12 @@ void SearchTab::showAlbumContextMenu(QTreeWidget *tree, const QPoint &pos)
             emit artistSelected(artistId);
         });
     }
+
+    auto *copyLink = menu.addAction(
+        QIcon(QStringLiteral(":/res/icons/edit-copy.svg")), tr("Copy album link"));
+    connect(copyLink, &QAction::triggered, this, [albumId] {
+        Clipboard::copyAlbumUrl(albumId);
+    });
 
     menu.addSeparator();
     auto *playNextAct = menu.addAction(

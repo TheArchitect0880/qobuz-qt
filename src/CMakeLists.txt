@@ -75,6 +75,7 @@ target_sources(qobuz-qt PRIVATE
     util/album.hpp
     util/artworkcache.hpp
     util/artworkcache.cpp
+    util/clipboard.hpp
     util/icon.hpp
     util/lyrics.hpp
     util/settings.hpp

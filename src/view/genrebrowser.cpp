@@ -1,6 +1,7 @@
 #include "genrebrowser.hpp"
 #include "../util/colors.hpp"
 #include "../util/albumqueuehelper.hpp"
+#include "../util/clipboard.hpp"
 #include "../util/style.hpp"
 
 #include <QAction>
@@ -822,6 +823,12 @@ void GenreBrowserView::onAlbumContextMenu(const QPoint &pos)
             emit artistSelected(artistId);
         });
     }
+
+    auto *copyLink = menu.addAction(
+        QIcon(QStringLiteral(":/res/icons/edit-copy.svg")), tr("Copy album link"));
+    connect(copyLink, &QAction::triggered, this, [albumId] {
+        Clipboard::copyAlbumUrl(albumId);
+    });
 
     menu.addSeparator();
     auto *albumNext = menu.addAction(

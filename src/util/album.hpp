@@ -4,6 +4,7 @@
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
+#include <QUrl>
 
 namespace AlbumInfo
 {
@@ -155,6 +156,15 @@ inline QString displayTitle(const QJsonObject &album)
     return value + QStringLiteral(" [")
         + QCoreApplication::translate("AlbumInfo", "Explicit")
         + QLatin1Char(']');
+}
+
+inline QString webUrl(const QString &albumId)
+{
+    const QString id = albumId.trimmed();
+    if (id.isEmpty())
+        return {};
+    return QStringLiteral("https://open.qobuz.com/album/")
+        + QString::fromLatin1(QUrl::toPercentEncoding(id));
 }
 
 inline QJsonArray awards(const QJsonObject &album)

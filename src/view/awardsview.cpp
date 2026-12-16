@@ -2,6 +2,7 @@
 #include "albumgridview.hpp"
 #include "../util/album.hpp"
 #include "../util/albumqueuehelper.hpp"
+#include "../util/clipboard.hpp"
 #include "../util/style.hpp"
 
 #include <QAction>
@@ -829,6 +830,12 @@ void AwardsView::showAlbumContextMenu(const QString &albumId, const QPoint &glob
             emit artistSelected(artistId);
         });
     }
+
+    auto *copyLink = menu.addAction(
+        QIcon(QStringLiteral(":/res/icons/edit-copy.svg")), tr("Copy album link"));
+    connect(copyLink, &QAction::triggered, this, [albumId] {
+        Clipboard::copyAlbumUrl(albumId);
+    });
 
     menu.addSeparator();
     auto *playNext = menu.addAction(

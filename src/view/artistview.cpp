@@ -3,6 +3,7 @@
 #include "../util/album.hpp"
 #include "../util/albumqueuehelper.hpp"
 #include "../util/artworkcache.hpp"
+#include "../util/clipboard.hpp"
 #include "../util/style.hpp"
 
 #include <QAction>
@@ -1182,6 +1183,12 @@ void ArtistView::onAlbumContextMenu(const QPoint &pos)
         tr("Open album: %1").arg(QString(title).replace(QLatin1Char('&'), QStringLiteral("&&"))));
     connect(openAlbum, &QAction::triggered, this, [this, albumId] {
         emit albumSelected(albumId);
+    });
+
+    auto *copyLink = menu.addAction(
+        QIcon(QStringLiteral(":/res/icons/edit-copy.svg")), tr("Copy album link"));
+    connect(copyLink, &QAction::triggered, this, [albumId] {
+        Clipboard::copyAlbumUrl(albumId);
     });
 
     menu.addSeparator();

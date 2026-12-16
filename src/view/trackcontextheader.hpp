@@ -3,6 +3,7 @@
 #include "../util/colors.hpp"
 #include "../util/album.hpp"
 #include "../util/artworkcache.hpp"
+#include "../util/clipboard.hpp"
 #include "../util/style.hpp"
 
 #include <QWidget>
@@ -12,6 +13,8 @@
 #include <QFont>
 #include <QPixmap>
 #include <QPushButton>
+#include <QMenu>
+#include <QAction>
 #include <QStringList>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -130,6 +133,22 @@ public:
         vlay->addStretch(1);
 
         hlay->addWidget(info, 1);
+
+        setContextMenuPolicy(Qt::CustomContextMenu);
+        QObject::connect(this, &QWidget::customContextMenuRequested, this,
+                [this](const QPoint &pos) {
+            showAlbumLinkContextMenu(mapToGlobal(pos));
+        });
+        m_title->setContextMenuPolicy(Qt::CustomContextMenu);
+        QObject::connect(m_title, &QWidget::customContextMenuRequested, this,
+                [this](const QPoint &pos) {
+            showAlbumLinkContextMenu(m_title->mapToGlobal(pos));
+        });
+        m_art->setContextMenuPolicy(Qt::CustomContextMenu);
+        QObject::connect(m_art, &QWidget::customContextMenuRequested, this,
+                [this](const QPoint &pos) {
+            showAlbumLinkContextMenu(m_art->mapToGlobal(pos));
+        });
 
         QObject::connect(&ArtworkCache::instance(), &ArtworkCache::loaded, this,
                 [this](const QString &url, const QPixmap &pixmap) {
@@ -270,6 +289,19 @@ public:
     }
 
 private:
+    void showAlbumLinkContextMenu(const QPoint &globalPos)
+    {
+        if (m_albumId.isEmpty())
+            return;
+        QMenu menu(this);
+        auto *copyLink = menu.addAction(
+            QIcon(QStringLiteral(":/res/icons/edit-copy.svg")), tr("Copy album link"));
+        QObject::connect(copyLink, &QAction::triggered, this, [this] {
+            Clipboard::copyAlbumUrl(m_albumId);
+        });
+        menu.exec(globalPos);
+    }
+
     void setAlbumAwards(const QJsonObject &album)
     {
         m_awardLinks.clear();
