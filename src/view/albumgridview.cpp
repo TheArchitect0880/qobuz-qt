@@ -11,6 +11,7 @@
 #include <QJsonValue>
 #include <QPainter>
 #include <QPainterPath>
+#include <QScrollBar>
 #include <QStyledItemDelegate>
 #include <QTimer>
 
@@ -202,7 +203,10 @@ AlbumGridView::AlbumGridView(QWidget *parent)
     setMovement(QListView::Static);
     setSelectionMode(QAbstractItemView::SingleSelection);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    // Keep the card area width stable while columns and scroll range change.
+    // Otherwise scrollbar visibility can toggle card columns and feed back
+    // into another height change while the window is being resized.
+    setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
     setFrameShape(QFrame::NoFrame);
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
@@ -214,14 +218,14 @@ AlbumGridView::AlbumGridView(QWidget *parent)
 
     m_layoutTimer = new QTimer(this);
     m_layoutTimer->setSingleShot(true);
-    m_layoutTimer->setInterval(50);
+    m_layoutTimer->setInterval(0);
     connect(m_layoutTimer, &QTimer::timeout, this, [this] {
         updateGridForCurrentWidth();
     });
     m_coverResizeTimer = new QTimer(this);
     m_coverResizeTimer->setSingleShot(true);
     m_coverResizeTimer->setInterval(80);
-    connect(m_coverResizeTimer, &QTimer::timeout, this, &AlbumGridView::refreshCoverPixmaps);
+    connect(m_coverResizeTimer, &QTimer::timeout, this, &AlbumGridView::finishResize);
 
     connect(this, &QListWidget::itemActivated, this, [this](QListWidgetItem *item) {
         if (item)
@@ -262,6 +266,9 @@ QSize AlbumGridView::cardSize() const
 
 void AlbumGridView::setAlbums(const QJsonArray &albums)
 {
+    m_resizeAnchorActive = false;
+    m_anchorId.clear();
+    m_anchorOffset = 0;
     clear();
     updateGridForCurrentWidth();
     for (const QJsonValue &value : albums)
@@ -364,9 +371,11 @@ void AlbumGridView::updateGridForCurrentWidth()
     const int cover = qMax(1, cellWidth - kCardSidePadding * 2);
     const int cellHeight = cover + kCardHeightExtra;
     const QSize size(cellWidth, cellHeight);
+    const bool sizeChanged = gridSize() != size;
     const bool coverChanged = cover != m_coverSize;
+
     m_coverSize = cover;
-    if (gridSize() != size) {
+    if (sizeChanged) {
         setGridSize(size);
         for (int i = 0; i < count(); ++i) {
             if (QListWidgetItem *it = item(i))
@@ -374,11 +383,33 @@ void AlbumGridView::updateGridForCurrentWidth()
         }
     }
     doItemsLayout();
+    if (sizeChanged && m_resizeAnchorActive && count() > 0) {
+        QListWidgetItem *anchor = nullptr;
+        for (int i = 0; i < count(); ++i) {
+            QListWidgetItem *it = item(i);
+            if (it && it->data(AlbumIdRole).toString() == m_anchorId) {
+                anchor = it;
+                break;
+            }
+        }
+        if (anchor) {
+            scrollToItem(anchor, QAbstractItemView::PositionAtTop);
+            if (verticalScrollMode() == QAbstractItemView::ScrollPerPixel) {
+                QScrollBar *bar = verticalScrollBar();
+                if (bar)
+                    bar->setValue(qBound(bar->minimum(),
+                                         bar->value() - m_anchorOffset,
+                                         bar->maximum()));
+            }
+        }
+    } else if (!sizeChanged && m_resizeAnchorActive) {
+        m_resizeAnchorActive = false;
+        m_anchorId.clear();
+        m_anchorOffset = 0;
+    }
     viewport()->update();
     m_inLayout = false;
-    if (isVisible())
-        m_hasLaidOut = true;
-    if (coverChanged && m_coverResizeTimer)
+    if (coverChanged && count() > 0 && m_coverResizeTimer)
         m_coverResizeTimer->start();
 }
 
@@ -423,6 +454,31 @@ void AlbumGridView::refreshCoverPixmaps()
     viewport()->update();
 }
 
+void AlbumGridView::finishResize()
+{
+    m_resizeAnchorActive = false;
+    m_anchorId.clear();
+    m_anchorOffset = 0;
+    refreshCoverPixmaps();
+}
+
+void AlbumGridView::captureResizeAnchor()
+{
+    if (m_resizeAnchorActive || count() <= 0)
+        return;
+    QListWidgetItem *anchor = itemAt(QPoint(8, 8));
+    if (!anchor)
+        anchor = itemAt(QPoint(8, 0));
+    if (!anchor)
+        return;
+    const QString id = anchor->data(AlbumIdRole).toString();
+    if (id.isEmpty())
+        return;
+    m_anchorId = id;
+    m_anchorOffset = visualItemRect(anchor).top();
+    m_resizeAnchorActive = true;
+}
+
 void AlbumGridView::activateAlbum(const QString &albumId)
 {
     if (albumId.isEmpty())
@@ -437,21 +493,19 @@ void AlbumGridView::activateAlbum(const QString &albumId)
 
 bool AlbumGridView::viewportEvent(QEvent *event)
 {
+    if (event->type() == QEvent::Resize && !m_inLayout)
+        captureResizeAnchor();
     const bool result = QListWidget::viewportEvent(event);
-    if (event->type() == QEvent::Resize) {
-        if (!m_hasLaidOut)
-            updateGridForCurrentWidth();
-        else
-            m_layoutTimer->start();
-    }
+    if (event->type() == QEvent::Resize && !m_inLayout)
+        m_layoutTimer->start();
     return result;
 }
 
 void AlbumGridView::resizeEvent(QResizeEvent *event)
 {
+    if (!m_inLayout)
+        captureResizeAnchor();
     QListWidget::resizeEvent(event);
-    if (!m_hasLaidOut)
-        updateGridForCurrentWidth();
-    else
+    if (!m_inLayout)
         m_layoutTimer->start();
 }

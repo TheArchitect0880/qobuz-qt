@@ -142,6 +142,21 @@ set_tests_properties(favorites_albums_test PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
+add_executable(albumgrid_resize_test
+    tests/albumgrid_resize_test.cpp
+    src/view/albumgridview.cpp
+    src/view/albumgridview.hpp
+    src/util/album.hpp
+    src/util/artworkcache.cpp
+    src/util/artworkcache.hpp
+)
+target_include_directories(albumgrid_resize_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(albumgrid_resize_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
+add_test(NAME albumgrid_resize_test COMMAND albumgrid_resize_test)
+set_tests_properties(albumgrid_resize_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+)
+
 add_test(NAME rust_auth_test
     COMMAND ${CARGO_CMD} test --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml" --lib
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"

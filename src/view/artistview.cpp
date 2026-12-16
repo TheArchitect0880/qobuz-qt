@@ -161,7 +161,16 @@ QPixmap artistPlaceholderPixmap(int size)
 class ArtistAlbumGrid : public QListWidget
 {
 public:
-    explicit ArtistAlbumGrid(QWidget *parent = nullptr) : QListWidget(parent) {}
+    explicit ArtistAlbumGrid(QWidget *parent = nullptr)
+        : QListWidget(parent)
+        , m_layoutTimer(new QTimer(this))
+    {
+        m_layoutTimer->setSingleShot(true);
+        m_layoutTimer->setInterval(0);
+        connect(m_layoutTimer, &QTimer::timeout, this, [this] {
+            applyGeometryUpdate();
+        });
+    }
 
     std::function<void()> onGeometryChanged;
 
@@ -189,15 +198,29 @@ public:
             onGeometryChanged();
     }
 
+    void scheduleGeometryUpdate()
+    {
+        if (m_layoutTimer)
+            m_layoutTimer->start();
+    }
+
+    void applyGeometryUpdate()
+    {
+        updateGridForCurrentWidth();
+        refreshLayoutHeight();
+    }
+
     void refreshLayoutHeight()
     {
         if (m_updatingHeight)
             return;
+        m_updatingHeight = true;
         if (count() == 0) {
-            setFixedHeight(0);
+            if (height() != 0)
+                setFixedHeight(0);
+            m_updatingHeight = false;
             return;
         }
-        m_updatingHeight = true;
         doItemsLayout();
         int bottom = 0;
         for (int i = 0; i < count(); ++i) {
@@ -219,11 +242,12 @@ protected:
     void resizeEvent(QResizeEvent *event) override
     {
         QListWidget::resizeEvent(event);
-        updateGridForCurrentWidth();
-        refreshLayoutHeight();
+        if (!m_updatingHeight)
+            scheduleGeometryUpdate();
     }
 
 private:
+    QTimer *m_layoutTimer = nullptr;
     bool m_updatingHeight = false;
     int m_coverSize = kPreferredCardWidth - kCardSidePadding * 2;
 };
@@ -476,6 +500,10 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     m_scroll->setWidgetResizable(true);
     m_scroll->setFrameShape(QFrame::NoFrame);
     m_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    // Keep the content width independent of whether the scrollbar is shown.
+    // Otherwise a grid height change can toggle the scrollbar, change the
+    // available width, switch card columns, and loop back to a new height.
+    m_scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
 
     auto *content = new QWidget(m_scroll);
     auto *contentLayout = new QVBoxLayout(content);
@@ -938,11 +966,7 @@ void ArtistView::rebuildAlbumGrid()
     }
     refreshCoverPixmaps();
     m_albumGrid->setVisible(!state.items.isEmpty());
-    m_albumGrid->refreshLayoutHeight();
-    QTimer::singleShot(0, this, [this] {
-        if (m_albumGrid)
-            m_albumGrid->refreshLayoutHeight();
-    });
+    m_albumGrid->scheduleGeometryUpdate();
     if (m_pendingScrollRestore >= 0 && state.loaded)
         scheduleScrollRestore();
 }

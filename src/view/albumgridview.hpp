@@ -33,12 +33,14 @@ protected:
     bool viewportEvent(QEvent *event) override;
 
 private:
+    QString m_anchorId;
+    int m_anchorOffset = 0;
+    bool m_resizeAnchorActive = false;
     QTimer *m_layoutTimer = nullptr;
     QTimer *m_coverResizeTimer = nullptr;
     QSet<QString> m_pendingCovers;
     QSet<QString> m_failedCovers;
     int m_coverSize = 162;
-    bool m_hasLaidOut = false;
     bool m_inLayout = false;
     QString m_lastActivatedAlbumId;
     qint64 m_lastActivatedMs = 0;
@@ -49,5 +51,7 @@ private:
     void queueCoverFetch(const QString &url);
     void applyCoverToGrid(const QString &url, const QPixmap &pixmap);
     void refreshCoverPixmaps();
+    void finishResize();
+    void captureResizeAnchor();
     void activateAlbum(const QString &albumId);
 };
