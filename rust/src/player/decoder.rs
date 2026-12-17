@@ -101,6 +101,15 @@ impl SharedBuf {
     }
 }
 
+/// Cancels the active streaming producer even if playback exits early.
+struct PrefetchCancelGuard(Arc<AtomicBool>);
+
+impl Drop for PrefetchCancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 struct SegmentStreamSource {
     buf: Arc<SharedBuf>,
     cancel: Arc<AtomicBool>,
@@ -517,6 +526,7 @@ fn play_segmented(
                 skip_samples += (p_data.initial_skip_secs * 44100.0) as u64;
             }
         }
+        let _cancel_guard = PrefetchCancelGuard(Arc::clone(&cancel));
 
         buf.wait_init(&cancel);
 
@@ -606,6 +616,7 @@ fn play_segmented(
         if info.manual_play
             && status.latest_play_request.load(Ordering::Acquire) != info.request_id
         {
+            cancel_optional_prefetch(&mut prefetched_next);
             return Ok(PlaybackEnd::Stopped);
         }
         let ao = audio_output.as_mut().unwrap();
@@ -1247,4 +1258,42 @@ fn play_plain(
         cancel_track_prefetch(&mut next);
     }
     Ok(PlaybackEnd::Eof)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn prefetch_cancel_guard_sets_flag_on_drop() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = PrefetchCancelGuard(Arc::clone(&cancel));
+            assert!(!cancel.load(Ordering::Acquire));
+        }
+        assert!(cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn blocked_prefetch_append_unblocks_when_cancelled() {
+        let buf = Arc::new(SharedBuf::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        buf.append(&vec![0u8; MAX_BUF_BYTES], &cancel);
+        assert_eq!(buf.queue.lock().unwrap().len(), MAX_BUF_BYTES);
+
+        let buf_writer = Arc::clone(&buf);
+        let cancel_writer = Arc::clone(&cancel);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            buf_writer.append(&[1u8; 64], &cancel_writer);
+            let _ = done_tx.send(());
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        cancel.store(true, Ordering::Release);
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("producer append exits after cancellation");
+        assert_eq!(buf.queue.lock().unwrap().len(), MAX_BUF_BYTES);
+    }
 }

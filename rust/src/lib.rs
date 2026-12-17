@@ -855,6 +855,12 @@ pub unsafe extern "C" fn qobuz_backend_logout(ptr: *mut Backend) {
     inner.active_login_request.store(0, Ordering::SeqCst);
     inner.session_epoch.fetch_add(1, Ordering::SeqCst);
     inner.client.clear_auth_state();
+    // Stop in-flight account work and drop retained failures so another
+    // account cannot observe or retry the previous session's downloads.
+    for cancel in inner.download_cancels.blocking_lock().values() {
+        cancel.store(true, Ordering::Relaxed);
+    }
+    inner.download_plans.blocking_lock().clear();
 }
 
 #[no_mangle]
@@ -3068,6 +3074,20 @@ fn select_playlist_indices(
     }
 }
 
+fn select_playlist_plan_indices(
+    plan: &PlaylistDownloadPlan,
+    selection: Option<&PlaylistRetrySelection>,
+    use_saved_plan: bool,
+) -> Vec<usize> {
+    if use_saved_plan {
+        // Saved retry plans already contain only the failed occurrences, so
+        // retry every entry even if some failures lack playlist occurrence IDs.
+        (0..plan.tracks.len()).collect()
+    } else {
+        select_playlist_indices(plan, selection)
+    }
+}
+
 fn trim_stored_plan(
     plan: &StoredDownloadPlan,
     failures: &[FailedDownloadTrack],
@@ -3890,7 +3910,11 @@ fn start_playlist_download(
         };
         let result = match plan_result {
             Ok(plan) => {
-                let selected_indices = select_playlist_indices(&plan, selection.as_ref());
+                let selected_indices = select_playlist_plan_indices(
+                    &plan,
+                    selection.as_ref(),
+                    use_saved_plan,
+                );
                 let outcome = run_playlist_plan(
                     client.clone(),
                     cb,
@@ -4187,6 +4211,44 @@ mod download_plan_tests {
             }),
         );
         assert_eq!(selected, vec![0]);
+    }
+
+    #[test]
+    fn saved_playlist_retry_keeps_failures_missing_occurrence_ids() {
+        let plan = playlist_plan();
+        let snapshot = trim_stored_plan(
+            &StoredDownloadPlan::Playlist(plan),
+            &[
+                FailedDownloadTrack {
+                    track_id: 2,
+                    playlist_track_id: None,
+                    original_index: Some(1),
+                    title: "Two Song".to_string(),
+                    error: "HTTP 503".to_string(),
+                },
+                FailedDownloadTrack {
+                    track_id: 2,
+                    playlist_track_id: Some(21),
+                    original_index: Some(2),
+                    title: "Two Song".to_string(),
+                    error: "HTTP 503".to_string(),
+                },
+            ],
+        )
+        .expect("failed occurrences produce a retry snapshot");
+        let StoredDownloadPlan::Playlist(trimmed) = snapshot else {
+            panic!("expected playlist snapshot");
+        };
+        let selection = PlaylistRetrySelection {
+            track_ids: vec![2],
+            playlist_track_ids: vec![21],
+            original_indices: Vec::new(),
+        };
+        assert_eq!(trimmed.tracks.len(), 2);
+        assert_eq!(
+            select_playlist_plan_indices(&trimmed, Some(&selection), true),
+            vec![0, 1]
+        );
     }
 
     #[test]

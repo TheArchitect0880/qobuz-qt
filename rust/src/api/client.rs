@@ -424,9 +424,10 @@ impl QobuzClient {
             .map_err(sanitize_reqwest_error)
     }
 
-    async fn has_auth_tokens(&self) -> bool {
-        let state = self.lock_auth();
-        state.access_token.is_some() || state.refresh_token.is_some()
+    fn session_changed_error() -> anyhow::Error {
+        anyhow::Error::new(AuthRefreshError(
+            "Session changed while request was in flight.".to_string(),
+        ))
     }
 
     fn record_refresh_failure(&self, state: &mut AuthState, message: String) -> anyhow::Error {
@@ -447,9 +448,12 @@ impl QobuzClient {
         anyhow::Error::new(SessionExpiredError(message))
     }
 
-    async fn expire_rejected_refreshed_session(&self) -> anyhow::Error {
+    async fn expire_rejected_refreshed_session(&self, generation: u64) -> anyhow::Error {
         let message = "Qobuz rejected the refreshed session.".to_string();
         let mut state = self.lock_auth();
+        if state.generation != generation {
+            return Self::session_changed_error();
+        }
         if state.expired || (state.access_token.is_none() && state.refresh_token.is_none()) {
             return anyhow::Error::new(SessionExpiredError(SESSION_EXPIRED_MESSAGE.to_string()));
         }
@@ -465,7 +469,7 @@ impl QobuzClient {
         (access_missing && state.refresh_token.is_some()) || expired
     }
 
-    async fn ensure_valid_auth(&self) -> Result<Option<String>> {
+    async fn ensure_valid_auth(&self) -> Result<(Option<String>, u64)> {
         {
             let mut state = self.lock_auth();
             if state.expired {
@@ -476,14 +480,14 @@ impl QobuzClient {
                 .expires_at
                 .is_some_and(|expires_at| now.saturating_add(60) >= expires_at);
             if !Self::needs_refresh(&state) {
-                return Ok(state.access_token.clone());
+                return Ok((state.access_token.clone(), state.generation));
             }
             if state.refresh_token.is_none() {
                 if state.access_token.is_some() && expired {
                     let message = "The saved session expired and cannot be renewed.".to_string();
                     return Err(self.expire_session(&mut state, message));
                 }
-                return Ok(state.access_token.clone());
+                return Ok((state.access_token.clone(), state.generation));
             }
             if let Some((when, message)) = &state.last_refresh_failure {
                 if when.elapsed() < self.refresh_cooldown {
@@ -496,7 +500,7 @@ impl QobuzClient {
         if state.expired {
             return Err(SessionExpiredError(SESSION_EXPIRED_MESSAGE.to_string()).into());
         }
-        Ok(state.access_token.clone())
+        Ok((state.access_token.clone(), state.generation))
     }
 
     async fn refresh_proactively(&self) -> Result<()> {
@@ -530,10 +534,17 @@ impl QobuzClient {
         self.perform_refresh().await
     }
 
-    async fn refresh_after_unauthorized(&self, used_token: Option<&str>) -> Result<Option<String>> {
+    async fn refresh_after_unauthorized(
+        &self,
+        used_token: Option<&str>,
+        generation: u64,
+    ) -> Result<Option<String>> {
         let _refresh_guard = self.refresh_lock.lock().await;
         {
             let mut state = self.lock_auth();
+            if state.generation != generation {
+                return Err(Self::session_changed_error());
+            }
             if state.expired {
                 return Err(SessionExpiredError(SESSION_EXPIRED_MESSAGE.to_string()).into());
             }
@@ -561,6 +572,9 @@ impl QobuzClient {
         }
         self.perform_refresh().await?;
         let state = self.lock_auth();
+        if state.generation != generation {
+            return Err(Self::session_changed_error());
+        }
         if state.expired {
             return Err(SessionExpiredError(SESSION_EXPIRED_MESSAGE.to_string()).into());
         }
@@ -568,7 +582,7 @@ impl QobuzClient {
     }
 
     async fn send_authorized(&self, builder: RequestBuilder) -> Result<Response> {
-        let token = self.ensure_valid_auth().await?;
+        let (token, generation) = self.ensure_valid_auth().await?;
         let request = self.build_authorized_request(builder, token.as_deref())?;
         let retry_request = request.try_clone();
         let response = self.execute_request(request).await?;
@@ -576,11 +590,19 @@ impl QobuzClient {
             return Ok(response);
         }
 
-        if !self.has_auth_tokens().await {
-            return Ok(response);
+        {
+            let state = self.lock_auth();
+            if state.generation != generation {
+                return Err(Self::session_changed_error());
+            }
+            if state.access_token.is_none() && state.refresh_token.is_none() {
+                return Ok(response);
+            }
         }
 
-        let new_token = self.refresh_after_unauthorized(token.as_deref()).await?;
+        let new_token = self
+            .refresh_after_unauthorized(token.as_deref(), generation)
+            .await?;
         let mut retry = retry_request
             .ok_or_else(|| anyhow::anyhow!("could not retry request after token refresh"))?;
         retry.headers_mut().remove(AUTHORIZATION);
@@ -592,7 +614,7 @@ impl QobuzClient {
         }
         let response = self.execute_request(retry).await?;
         if response.status() == StatusCode::UNAUTHORIZED {
-            return Err(self.expire_rejected_refreshed_session().await);
+            return Err(self.expire_rejected_refreshed_session(generation).await);
         }
         Ok(response)
     }
@@ -966,11 +988,23 @@ impl QobuzClient {
         format: Format,
     ) -> Result<TrackFileUrlDto> {
         let mut refreshed = false;
+        let mut bound_generation: Option<u64> = None;
         loop {
-            let _ = self.ensure_valid_auth().await?;
+            let (_, generation) = self.ensure_valid_auth().await?;
+            if let Some(bound) = bound_generation {
+                if generation != bound {
+                    return Err(Self::session_changed_error());
+                }
+            } else {
+                bound_generation = Some(generation);
+            }
+            let generation = bound_generation.unwrap_or(generation);
             self.ensure_session().await?;
             let (session_id, session_infos, token) = {
                 let state = self.lock_auth();
+                if state.generation != generation {
+                    return Err(Self::session_changed_error());
+                }
                 (
                     state
                         .session_id
@@ -1005,7 +1039,14 @@ impl QobuzClient {
             let response = self.execute_request(request).await?;
 
             if response.status() == StatusCode::UNAUTHORIZED {
-                if !self.has_auth_tokens().await {
+                let no_tokens = {
+                    let state = self.lock_auth();
+                    if state.generation != generation {
+                        return Err(Self::session_changed_error());
+                    }
+                    state.access_token.is_none() && state.refresh_token.is_none()
+                };
+                if no_tokens {
                     let err = Self::check_response(response)
                         .await
                         .err()
@@ -1013,11 +1054,14 @@ impl QobuzClient {
                     return Err(err);
                 }
                 if refreshed {
-                    return Err(self.expire_rejected_refreshed_session().await);
+                    return Err(
+                        self.expire_rejected_refreshed_session(generation).await
+                    );
                 }
                 // Refresh clears the playback session; rebuild session/start and
                 // the signed file/url request on the next iteration.
-                self.refresh_after_unauthorized(token.as_deref()).await?;
+                self.refresh_after_unauthorized(token.as_deref(), generation)
+                    .await?;
                 refreshed = true;
                 continue;
             }
@@ -2457,6 +2501,82 @@ mod tests {
         assert!(token.is_none());
         assert!(refresh.is_none());
         assert!(expires_at.is_none());
+        assert!(events.lock().unwrap().is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_switch_prevents_old_request_retrying_with_new_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let unexpected_requests = StdArc::new(StdMutex::new(0usize));
+        let unexpected_for_server = unexpected_requests.clone();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut first).await.unwrap();
+            assert_eq!(request.path(), "/user/get");
+            assert_eq!(request.header("authorization"), Some("Bearer account-a-token"));
+            started_tx.send(()).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let body = serde_json::json!({"message": "unauthorized"}).to_string();
+            let wire = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = first.write_all(wire.as_bytes()).await;
+            let _ = first.shutdown().await;
+
+            if let Ok(Ok((mut extra, _))) = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                listener.accept(),
+            )
+            .await
+            {
+                *unexpected_for_server.lock().unwrap() += 1;
+                let _ = read_request(&mut extra).await;
+                let body = serde_json::json!({
+                    "access_token": "should-not-happen",
+                    "refresh_token": "should-not-happen",
+                    "expires_in": 3600,
+                    "user": {"id": 1}
+                })
+                .to_string();
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = extra.write_all(wire.as_bytes()).await;
+                let _ = extra.shutdown().await;
+            }
+        });
+        let (notifier, events) = collect_events();
+        let client = QobuzClient::new_for_test(&format!("http://{addr}/"), notifier).unwrap();
+        client.set_auth_state(
+            Some("account-a-token".to_string()),
+            Some("account-a-refresh".to_string()),
+            Some(now() + 3600),
+        );
+
+        let (result, ()) = tokio::join!(
+            client.get_user(),
+            async {
+                started_rx.await.unwrap();
+                client.set_auth_state(
+                    Some("account-b-token".to_string()),
+                    Some("account-b-refresh".to_string()),
+                    Some(now() + 3600),
+                );
+            }
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("Session changed"), "{err}");
+        assert_eq!(*unexpected_requests.lock().unwrap(), 0);
+        let (token, refresh, _) = client.auth_state();
+        assert_eq!(token.as_deref(), Some("account-b-token"));
+        assert_eq!(refresh.as_deref(), Some("account-b-refresh"));
         assert!(events.lock().unwrap().is_empty());
         server.await.unwrap();
     }
