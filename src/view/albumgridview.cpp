@@ -12,6 +12,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QScrollBar>
+#include <QShowEvent>
 #include <QStyledItemDelegate>
 #include <QTimer>
 
@@ -227,6 +228,17 @@ AlbumGridView::AlbumGridView(QWidget *parent)
     m_coverResizeTimer->setInterval(80);
     connect(m_coverResizeTimer, &QTimer::timeout, this, &AlbumGridView::finishResize);
 
+    m_coverScanTimer = new QTimer(this);
+    m_coverScanTimer->setSingleShot(true);
+    m_coverScanTimer->setInterval(0);
+    connect(m_coverScanTimer, &QTimer::timeout, this, [this] {
+        updateVisibleCovers(false);
+    });
+    connect(verticalScrollBar(), &QScrollBar::valueChanged, this,
+            [this](int) { scheduleVisibleCoverUpdate(); });
+    connect(verticalScrollBar(), &QScrollBar::rangeChanged, this,
+            [this](int, int) { scheduleVisibleCoverUpdate(); });
+
     connect(this, &QListWidget::itemActivated, this, [this](QListWidgetItem *item) {
         if (item)
             activateAlbum(item->data(AlbumIdRole).toString());
@@ -270,11 +282,12 @@ void AlbumGridView::setAlbums(const QJsonArray &albums)
     m_anchorId.clear();
     m_anchorOffset = 0;
     clear();
+    m_coverItems.clear();
     updateGridForCurrentWidth();
     for (const QJsonValue &value : albums)
         addAlbumItem(value.toObject());
     updateGridForCurrentWidth();
-    refreshCoverPixmaps();
+    scheduleVisibleCoverUpdate();
     viewport()->update();
 }
 
@@ -285,7 +298,7 @@ void AlbumGridView::appendAlbums(const QJsonArray &albums)
     for (const QJsonValue &value : albums)
         addAlbumItem(value.toObject());
     updateGridForCurrentWidth();
-    refreshCoverPixmaps();
+    scheduleVisibleCoverUpdate();
     viewport()->update();
 }
 
@@ -293,10 +306,19 @@ void AlbumGridView::removeAlbum(const QString &albumId)
 {
     for (int i = count() - 1; i >= 0; --i) {
         QListWidgetItem *it = item(i);
-        if (it && it->data(AlbumIdRole).toString() == albumId)
-            delete takeItem(i);
+        if (!it || it->data(AlbumIdRole).toString() != albumId)
+            continue;
+        const QString url = it->data(CoverUrlRole).toString();
+        auto mapIt = m_coverItems.find(url);
+        if (mapIt != m_coverItems.end()) {
+            mapIt->removeAll(it);
+            if (mapIt->isEmpty())
+                m_coverItems.erase(mapIt);
+        }
+        delete takeItem(i);
     }
     updateGridForCurrentWidth();
+    scheduleVisibleCoverUpdate();
     viewport()->update();
 }
 
@@ -349,10 +371,8 @@ void AlbumGridView::addAlbumItem(const QJsonObject &album)
     }
     item->setToolTip(tooltip.join(QStringLiteral("\n")));
 
-    if (!coverUrl.isEmpty()
-        && ArtworkCache::instance().pixmap(coverUrl).isNull()
-        && !m_failedCovers.contains(coverUrl))
-        queueCoverFetch(coverUrl);
+    if (!coverUrl.isEmpty())
+        m_coverItems[coverUrl].append(item);
 }
 
 void AlbumGridView::updateGridForCurrentWidth()
@@ -367,6 +387,7 @@ void AlbumGridView::updateGridForCurrentWidth()
         return;
     m_inLayout = true;
     const int columns = qMax(1, qRound(static_cast<double>(width) / kPreferredCardWidth));
+    m_gridColumns = columns;
     const int cellWidth = qMax(1, qMin(width / columns, kMaxCardWidth));
     const int cover = qMax(1, cellWidth - kCardSidePadding * 2);
     const int cellHeight = cover + kCardHeightExtra;
@@ -411,6 +432,78 @@ void AlbumGridView::updateGridForCurrentWidth()
     m_inLayout = false;
     if (coverChanged && count() > 0 && m_coverResizeTimer)
         m_coverResizeTimer->start();
+    scheduleVisibleCoverUpdate();
+}
+
+void AlbumGridView::scheduleVisibleCoverUpdate()
+{
+    if (m_coverScanTimer)
+        m_coverScanTimer->start();
+}
+
+void AlbumGridView::updateVisibleCovers(bool forceRescale)
+{
+    if (!isVisible() || count() <= 0
+        || viewport()->width() <= 0 || viewport()->height() <= 0)
+        return;
+
+    const int columns = qMax(1, m_gridColumns);
+    const QSize cell = gridSize().isValid() ? gridSize() : cardSize();
+    const int rowsPerScreen = qMax(
+        1, (viewport()->height() + qMax(1, cell.height()) - 1) / qMax(1, cell.height()));
+    const QModelIndex top = indexAt(QPoint(4, 4));
+    const int firstIndex = top.isValid() ? top.row() : 0;
+    const int firstRow = firstIndex / columns;
+    const int startRow = qMax(0, firstRow - rowsPerScreen);
+    const int lastRow = qMax(0, (count() - 1) / columns);
+    // Visible rows plus roughly one screen ahead (and one behind for reverse scrolling).
+    const int endRow = qMin(lastRow, firstRow + rowsPerScreen * 2);
+    const int start = startRow * columns;
+    const int end = qMin(count() - 1, (endRow + 1) * columns - 1);
+
+    const qreal dpr = qMax<qreal>(1.0, devicePixelRatioF());
+    const int targetSide = qMax(1, qRound(m_coverSize * dpr));
+    const auto isCurrentSize = [targetSide, dpr](const QPixmap &pixmap) {
+        return !pixmap.isNull()
+            && pixmap.width() == targetSide
+            && pixmap.height() == targetSide
+            && qFuzzyCompare(pixmap.devicePixelRatio(), dpr);
+    };
+    const bool deferRescale = !forceRescale
+        && m_coverResizeTimer && m_coverResizeTimer->isActive();
+    bool changed = false;
+
+    for (int i = start; i <= end; ++i) {
+        QListWidgetItem *item = this->item(i);
+        if (!item)
+            continue;
+        const QString url = item->data(CoverUrlRole).toString();
+        if (url.isEmpty() || m_failedCovers.contains(url))
+            continue;
+
+        const QPixmap existing = item->data(CoverPixmapRole).value<QPixmap>();
+        const QPixmap source = ArtworkCache::instance().pixmap(url);
+        if (!source.isNull()) {
+            if (deferRescale || isCurrentSize(existing))
+                continue;
+            item->setData(CoverPixmapRole,
+                          scaledCoverPixmap(source, m_coverSize, dpr));
+            changed = true;
+        } else if (!existing.isNull()) {
+            // The source may have been evicted from the memory cache. Reuse the
+            // cover already on the card rather than refetching it on scroll.
+            if (deferRescale || isCurrentSize(existing))
+                continue;
+            item->setData(CoverPixmapRole,
+                          scaledCoverPixmap(existing, m_coverSize, dpr));
+            changed = true;
+        } else if (!m_pendingCovers.contains(url)) {
+            queueCoverFetch(url);
+        }
+    }
+
+    if (changed)
+        viewport()->update();
 }
 
 void AlbumGridView::queueCoverFetch(const QString &url)
@@ -427,11 +520,14 @@ void AlbumGridView::applyCoverToGrid(const QString &url, const QPixmap &pixmap)
 {
     if (pixmap.isNull())
         return;
+    const auto it = m_coverItems.constFind(url);
+    if (it == m_coverItems.constEnd() || it->isEmpty())
+        return;
+
     const QPixmap scaled = scaledCoverPixmap(
         pixmap, m_coverSize, devicePixelRatioF());
-    for (int i = 0; i < count(); ++i) {
-        QListWidgetItem *item = this->item(i);
-        if (item && item->data(CoverUrlRole).toString() == url)
+    for (QListWidgetItem *item : *it) {
+        if (item)
             item->setData(CoverPixmapRole, scaled);
     }
     viewport()->update();
@@ -439,19 +535,7 @@ void AlbumGridView::applyCoverToGrid(const QString &url, const QPixmap &pixmap)
 
 void AlbumGridView::refreshCoverPixmaps()
 {
-    const qreal dpr = devicePixelRatioF();
-    for (int i = 0; i < count(); ++i) {
-        QListWidgetItem *item = this->item(i);
-        if (!item)
-            continue;
-        const QString url = item->data(CoverUrlRole).toString();
-        if (url.isEmpty())
-            continue;
-        const QPixmap source = ArtworkCache::instance().pixmap(url);
-        if (!source.isNull())
-            item->setData(CoverPixmapRole, scaledCoverPixmap(source, m_coverSize, dpr));
-    }
-    viewport()->update();
+    updateVisibleCovers(true);
 }
 
 void AlbumGridView::finishResize()
@@ -508,4 +592,10 @@ void AlbumGridView::resizeEvent(QResizeEvent *event)
     QListWidget::resizeEvent(event);
     if (!m_inLayout)
         m_layoutTimer->start();
+}
+
+void AlbumGridView::showEvent(QShowEvent *event)
+{
+    QListWidget::showEvent(event);
+    scheduleVisibleCoverUpdate();
 }

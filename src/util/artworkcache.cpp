@@ -2,7 +2,9 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFutureWatcher>
 #include <QImage>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QNetworkAccessManager>
 #include <QNetworkDiskCache>
 #include <QNetworkReply>
@@ -95,25 +97,48 @@ void ArtworkCache::onReplyFinished(QNetworkReply *reply)
     const QString url = reply->property("artworkUrl").toString();
     if (url.isEmpty())
         return;
-    m_pending.remove(url);
 
     if (reply->error() != QNetworkReply::NoError) {
+        m_pending.remove(url);
         emit failed(url);
         return;
     }
 
-    QImage image;
-    if (!image.loadFromData(reply->readAll())) {
+    const QByteArray data = reply->readAll();
+    if (data.isEmpty()) {
+        m_pending.remove(url);
         emit failed(url);
         return;
     }
-    if (image.width() > kMaxStoredDimension || image.height() > kMaxStoredDimension)
-        image = image.scaled(kMaxStoredDimension, kMaxStoredDimension,
-                             Qt::KeepAspectRatio, Qt::SmoothTransformation);
 
-    QPixmap pixmap = QPixmap::fromImage(image);
-    const qint64 costKb = qMax<qint64>(
-        1, (static_cast<qint64>(pixmap.width()) * pixmap.height() * 4) / 1024);
-    m_memory.insert(url, new QPixmap(pixmap), static_cast<int>(qMin<qint64>(costKb, kMemoryCacheKb)));
-    emit loaded(url, pixmap);
+    // Decode and downscale off the UI thread. Keep the URL pending until the
+    // decode completes so scrolling cannot enqueue a duplicate network fetch.
+    auto *watcher = new QFutureWatcher<QImage>(this);
+    connect(watcher, &QFutureWatcher<QImage>::finished, this,
+            [this, watcher, url] {
+        const QImage image = watcher->result();
+        watcher->deleteLater();
+        m_pending.remove(url);
+        if (image.isNull()) {
+            emit failed(url);
+            return;
+        }
+
+        const QPixmap pixmap = QPixmap::fromImage(image);
+        const qint64 costKb = qMax<qint64>(
+            1, (static_cast<qint64>(pixmap.width()) * pixmap.height() * 4) / 1024);
+        m_memory.insert(url, new QPixmap(pixmap),
+                        static_cast<int>(qMin<qint64>(costKb, kMemoryCacheKb)));
+        emit loaded(url, pixmap);
+    });
+    watcher->setFuture(QtConcurrent::run([data]() -> QImage {
+        QImage image;
+        if (!image.loadFromData(data))
+            return {};
+        if (image.width() > kMaxStoredDimension || image.height() > kMaxStoredDimension) {
+            image = image.scaled(kMaxStoredDimension, kMaxStoredDimension,
+                                 Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+        return image;
+    }));
 }

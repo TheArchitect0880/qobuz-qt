@@ -20,7 +20,7 @@ if (POLICY CMP0072)
 endif ()
 
 # Find Qt 6
-find_package(Qt6 COMPONENTS Core Widgets Network Gui Svg REQUIRED)
+find_package(Qt6 COMPONENTS Core Widgets Network Gui Svg Concurrent REQUIRED)
 if (USE_DBUS)
     find_package(Qt6 OPTIONAL_COMPONENTS DBus QUIET)
 endif ()
@@ -136,7 +136,7 @@ target_include_directories(favorites_albums_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/rust/include"
 )
-target_link_libraries(favorites_albums_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
+target_link_libraries(favorites_albums_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent)
 add_test(NAME favorites_albums_test COMMAND favorites_albums_test)
 set_tests_properties(favorites_albums_test PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
@@ -151,9 +151,24 @@ add_executable(albumgrid_resize_test
     src/util/artworkcache.hpp
 )
 target_include_directories(albumgrid_resize_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(albumgrid_resize_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
+target_link_libraries(albumgrid_resize_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent)
 add_test(NAME albumgrid_resize_test COMMAND albumgrid_resize_test)
 set_tests_properties(albumgrid_resize_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+)
+
+add_executable(albumgrid_covers_test
+    tests/albumgrid_covers_test.cpp
+    src/view/albumgridview.cpp
+    src/view/albumgridview.hpp
+    src/util/album.hpp
+    src/util/artworkcache.cpp
+    src/util/artworkcache.hpp
+)
+target_include_directories(albumgrid_covers_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(albumgrid_covers_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent)
+add_test(NAME albumgrid_covers_test COMMAND albumgrid_covers_test)
+set_tests_properties(albumgrid_covers_test PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
@@ -235,6 +250,7 @@ target_link_libraries(qobuz-qt PRIVATE
     Qt6::Network
     Qt6::Gui
     Qt6::Svg
+    Qt6::Concurrent
     qobuz_backend_lib
 )
 
