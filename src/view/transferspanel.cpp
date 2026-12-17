@@ -2,8 +2,11 @@
 
 #include "../util/icon.hpp"
 
+#include <QColor>
 #include <QDesktopServices>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QSet>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -18,6 +21,7 @@ namespace
 constexpr int TransferIdRole = Qt::UserRole + 1;
 constexpr int StatusRole = Qt::UserRole + 2;
 constexpr int PathRole = Qt::UserRole + 3;
+constexpr int InfoRole = Qt::UserRole + 4;
 
 QString statusLabel(const QString &status, int failedCount)
 {
@@ -118,10 +122,25 @@ void TransfersPanel::onContextMenuRequested(const QPoint &pos)
     auto *item = m_tree->itemAt(pos);
     if (!item)
         return;
+    if (QTreeWidgetItem *parent = item->parent())
+        item = parent;
 
     const quint64 transferId = item->data(0, TransferIdRole).toULongLong();
     const QString status = item->data(0, StatusRole).toString();
     const QString path = item->data(0, PathRole).toString();
+    const QJsonObject info = item->data(0, InfoRole).toJsonObject();
+    const QString kind = info["kind"].toString();
+    const QString sourceId = info["id"].toString();
+    QJsonArray failedIds;
+    QSet<qint64> seenFailedIds;
+    for (const auto &value : info["failed_items"].toArray()) {
+        const qint64 trackId = static_cast<qint64>(
+            value.toObject()["track_id"].toDouble());
+        if (trackId <= 0 || seenFailedIds.contains(trackId))
+            continue;
+        seenFailedIds.insert(trackId);
+        failedIds.append(trackId);
+    }
 
     QMenu menu(this);
     if (!isTerminalStatus(status)) {
@@ -130,6 +149,25 @@ void TransfersPanel::onContextMenuRequested(const QPoint &pos)
             emit cancelTransferRequested(transferId);
         });
     } else {
+        if (!failedIds.isEmpty()
+            && (kind == QLatin1String("album")
+                || kind == QLatin1String("playlist")
+                || kind == QLatin1String("track"))) {
+            const QString retryText = failedIds.size() == 1
+                ? tr("Retry failed track")
+                : tr("Retry failed tracks (%1)").arg(failedIds.size());
+            auto *retry = menu.addAction(
+                Icon::get(QStringLiteral("view-refresh")), retryText);
+            const QJsonObject request{
+                {"kind", kind},
+                {"id", sourceId},
+                {"track_ids", failedIds},
+                {"format_id", info["format_id"].toInt(7)},
+            };
+            connect(retry, &QAction::triggered, this, [this, request] {
+                emit retryFailedRequested(request);
+            });
+        }
         if (status == QLatin1String("completed") && !path.isEmpty()) {
             auto *show = menu.addAction(Icon::get(QStringLiteral("folder-txt")), tr("Show in folder"));
             connect(show, &QAction::triggered, this, [path] {
@@ -176,20 +214,38 @@ void TransfersPanel::upsertTransfer(const QJsonObject &info, const QString &stat
         m_items.insert(transferId, item);
     }
 
-    QString label = info["label"].toString();
+    QJsonObject merged = item->data(0, InfoRole).toJsonObject();
+    for (auto it = info.begin(); it != info.end(); ++it) {
+        if (!it.value().isUndefined() && !it.value().isNull())
+            merged.insert(it.key(), it.value());
+    }
+
+    QString label = merged["label"].toString();
     if (label.isEmpty() && !item->text(ColTitle).isEmpty())
         label = item->text(ColTitle);
     if (label.isEmpty())
-        label = info["id"].toString();
+        label = merged["id"].toString();
     const QString rawStatus = statusOverride.isEmpty()
         ? info["status"].toString() : statusOverride;
     const QString status = rawStatus.isEmpty() ? QStringLiteral("running") : rawStatus;
-    const int current = info["current"].toInt();
-    const int total = info["total_tracks"].toInt();
-    const int failed = info["failed_tracks"].toInt();
-    const QString currentTrack = info["track_title"].toString();
-    const qint64 downloaded = static_cast<qint64>(info["downloaded_bytes"].toDouble());
-    const qint64 totalBytes = static_cast<qint64>(info["total_bytes"].toDouble(-1));
+
+    if (status == QLatin1String("failed") && merged["kind"].toString() == QLatin1String("track")
+        && merged["failed_items"].toArray().isEmpty()) {
+        const qint64 trackId = merged["id"].toString().toLongLong();
+        merged.insert("failed_items", QJsonArray{QJsonObject{
+            {"track_id", trackId},
+            {"title", label},
+            {"error", info["error"].toString()},
+        }});
+        merged.insert("failed_tracks", 1);
+    }
+    const int current = merged["current"].toInt();
+    const int total = merged["total_tracks"].toInt();
+    const int failed = merged["failed_tracks"].toInt();
+    const QString currentTrack = merged["track_title"].toString();
+    const qint64 downloaded = static_cast<qint64>(merged["downloaded_bytes"].toDouble());
+    const qint64 totalBytes = static_cast<qint64>(merged["total_bytes"].toDouble(-1));
+    item->setData(0, InfoRole, merged);
 
     item->setText(ColTitle, label);
     item->setText(ColStatus, statusLabel(status, failed));
@@ -213,11 +269,34 @@ void TransfersPanel::upsertTransfer(const QJsonObject &info, const QString &stat
     if (status == QLatin1String("failed"))
         currentText = info["error"].toString();
     else if (status == QLatin1String("completed"))
-        currentText = info["path"].toString();
+        currentText = merged["path"].toString();
     item->setText(ColCurrent, currentText);
     item->setToolTip(ColCurrent, currentText);
     item->setData(0, PathRole, status == QLatin1String("completed")
-        ? info["path"].toString() : QString());
+        ? merged["path"].toString() : QString());
+
+    while (item->childCount() > 0)
+        delete item->takeChild(0);
+    const QJsonArray failedItems = merged["failed_items"].toArray();
+    if (isTerminalStatus(status) && !failedItems.isEmpty()) {
+        for (const auto &value : failedItems) {
+            const QJsonObject failure = value.toObject();
+            const qint64 failedTrackId = static_cast<qint64>(
+                failure["track_id"].toDouble());
+            QString title = failure["title"].toString();
+            if (title.isEmpty())
+                title = tr("Track %1").arg(failedTrackId);
+            const QString error = failure["error"].toString();
+            auto *child = new QTreeWidgetItem(item);
+            child->setText(ColTitle, QStringLiteral("  ") + title);
+            child->setText(ColStatus, tr("Failed"));
+            child->setForeground(ColStatus, QColor("#d97777"));
+            child->setText(ColCurrent, error);
+            child->setToolTip(ColTitle, title);
+            child->setToolTip(ColCurrent, error);
+        }
+        item->setExpanded(true);
+    }
 
     updateSummary();
 }

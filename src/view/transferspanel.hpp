@@ -25,6 +25,7 @@ public:
 signals:
     void cancelTransferRequested(quint64 transferId);
     void cancelAllTransfersRequested();
+    void retryFailedRequested(const QJsonObject &info);
 
 private slots:
     void onContextMenuRequested(const QPoint &pos);

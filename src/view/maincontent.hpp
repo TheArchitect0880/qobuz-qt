@@ -18,6 +18,8 @@
 #include <QJsonArray>
 #include <QSet>
 
+class QLineEdit;
+
 class MainContent : public QWidget
 {
     Q_OBJECT
@@ -98,6 +100,9 @@ private:
     QLabel              *m_welcome    = nullptr;
     List::Tracks        *m_tracks     = nullptr;
     TrackContextHeader  *m_header     = nullptr;
+    QWidget             *m_playlistFilterBar = nullptr;
+    QLineEdit           *m_playlistFilter = nullptr;
+    QLabel              *m_playlistFilterCount = nullptr;
     FavoriteAlbumsView  *m_favAlbumsView = nullptr;
     FavoriteArtistsView *m_artistList = nullptr;
     ArtistView          *m_artistView = nullptr;
@@ -119,6 +124,7 @@ private:
 
     void updateFavTracksFooter();
     void hideFavTracksChrome();
+    void hidePlaylistFilter();
     void maybeAutoLoadMoreFavTracks();
     void scheduleFavTracksAutoLoadCheck();
 };

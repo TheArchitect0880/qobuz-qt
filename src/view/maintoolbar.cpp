@@ -276,6 +276,19 @@ void MainToolBar::setPlaying(bool playing)
     m_playPause->setText(playing ? tr("Pause") : tr("Play"));
 }
 
+void MainToolBar::holdSeekTarget(quint64 targetMs)
+{
+    if (targetMs == 0)
+        return;
+    m_seekPending = true;
+    m_restoreSeekHold = true;
+    m_pendingSeekTarget = targetMs;
+    m_pendingSeekStartedMs = QDateTime::currentMSecsSinceEpoch();
+    const quint64 duration = m_backend->duration();
+    if (duration > 0)
+        updateProgress(targetMs, duration);
+}
+
 void MainToolBar::setCurrentTrack(const QJsonObject &track)
 {
     m_currentTrack = track;
@@ -405,6 +418,7 @@ void MainToolBar::onBackendStateChanged(const QString &state)
     setPlaying(playing);
     if (state == QStringLiteral("idle")) {
         m_seekPending = false;
+        m_restoreSeekHold = false;
         m_seeking = false;
         m_progress->blockSignals(true);
         m_progress->setValue(0);
@@ -415,7 +429,8 @@ void MainToolBar::onBackendStateChanged(const QString &state)
 
 void MainToolBar::onTrackChanged(const QJsonObject &track)
 {
-    m_seekPending = false;
+    if (!m_restoreSeekHold)
+        m_seekPending = false;
     m_seeking = false;
     setCurrentTrack(track);
 }
@@ -432,6 +447,7 @@ void MainToolBar::onPositionChanged(quint64 position, quint64 duration)
             return;
 
         m_seekPending = false;
+        m_restoreSeekHold = false;
     }
 
     updateProgress(position, duration);

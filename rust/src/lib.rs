@@ -263,6 +263,13 @@ where
     }
 }
 
+#[derive(Clone, serde::Serialize)]
+struct FailedDownloadTrack {
+    track_id: i64,
+    title: String,
+    error: String,
+}
+
 fn emit_download_started(
     cb: EventCallback,
     ud: SendPtr,
@@ -271,6 +278,7 @@ fn emit_download_started(
     transfer_id: u64,
     label: &str,
     total_tracks: usize,
+    format_id: i32,
 ) {
     call_cb(
         cb,
@@ -283,6 +291,7 @@ fn emit_download_started(
             "label": label,
             "status": "running",
             "total_tracks": total_tracks,
+            "format_id": format_id,
         })
         .to_string(),
     );
@@ -333,6 +342,7 @@ fn emit_download_finished(
     path: &str,
     total_tracks: usize,
     failed_tracks: usize,
+    failed_items: &[FailedDownloadTrack],
 ) {
     call_cb(
         cb,
@@ -348,6 +358,7 @@ fn emit_download_finished(
             "current": total_tracks,
             "total_tracks": total_tracks,
             "failed_tracks": failed_tracks,
+            "failed_items": failed_items,
         })
         .to_string(),
     );
@@ -2431,19 +2442,15 @@ pub unsafe extern "C" fn qobuz_backend_unsubscribe_playlist(ptr: *mut Backend, p
 
 // ---------- Downloads ----------
 
-#[no_mangle]
-pub unsafe extern "C" fn qobuz_backend_download_track(
-    ptr: *mut Backend,
+fn start_track_download(
+    inner: &BackendInner,
     track_id: i64,
-    format_id: i32,
-    settings_json: *const c_char,
+    format: Format,
+    settings: DownloadSettings,
 ) {
-    let inner = &(*ptr).0;
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
-    let format = Format::from_id(format_id);
-    let settings = parse_download_settings(&CStr::from_ptr(settings_json).to_string_lossy());
     let transfer_id = inner.next_transfer_id.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
     inner.download_cancels.blocking_lock().insert(transfer_id, cancel.clone());
@@ -2478,7 +2485,16 @@ pub unsafe extern "C" fn qobuz_backend_download_track(
                 None,
                 Some(&audio),
             );
-            emit_download_started(cb, ud, "track", &track_id.to_string(), transfer_id, &title, 1);
+            emit_download_started(
+                cb,
+                ud,
+                "track",
+                &track_id.to_string(),
+                transfer_id,
+                &title,
+                1,
+                format.id(),
+            );
 
             let art_folder = out_path.parent().unwrap_or_else(|| std::path::Path::new(&settings.folder));
             let cover_path = if settings.save_artwork || settings.embed_artwork {
@@ -2561,23 +2577,24 @@ pub unsafe extern "C" fn qobuz_backend_download_track(
             )?;
             cleanup_temporary_cover_art(cover_path.clone(), settings.save_artwork).await;
 
-            Ok::<_, anyhow::Error>(out_path)
+            Ok::<_, anyhow::Error>((out_path, title))
         }
         .await;
 
         download_cancels.lock().await.remove(&transfer_id);
 
         match result {
-            Ok(path) => emit_download_finished(
+            Ok((path, label)) => emit_download_finished(
                 cb,
                 ud,
                 "track",
                 &track_id.to_string(),
                 transfer_id,
-                "Track",
+                &label,
                 &path.to_string_lossy(),
                 1,
                 0,
+                &[],
             ),
             Err(e) if is_cancelled_error(&e) => emit_download_cancelled(cb, ud, "track", &track_id.to_string(), transfer_id, "Track"),
             Err(e) => emit_download_failed(cb, ud, "track", &track_id.to_string(), transfer_id, &e.to_string()),
@@ -2586,19 +2603,28 @@ pub unsafe extern "C" fn qobuz_backend_download_track(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn qobuz_backend_download_album(
+pub unsafe extern "C" fn qobuz_backend_download_track(
     ptr: *mut Backend,
-    album_id: *const c_char,
+    track_id: i64,
     format_id: i32,
     settings_json: *const c_char,
 ) {
     let inner = &(*ptr).0;
+    let format = Format::from_id(format_id);
+    let settings = parse_download_settings(&CStr::from_ptr(settings_json).to_string_lossy());
+    start_track_download(inner, track_id, format, settings);
+}
+
+fn start_album_download(
+    inner: &BackendInner,
+    album_id: String,
+    format: Format,
+    settings: DownloadSettings,
+    only_track_ids: Option<Vec<i64>>,
+) {
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
-    let format = Format::from_id(format_id);
-    let album_id = CStr::from_ptr(album_id).to_string_lossy().into_owned();
-    let settings = parse_download_settings(&CStr::from_ptr(settings_json).to_string_lossy());
     let transfer_id = inner.next_transfer_id.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
     inner.download_cancels.blocking_lock().insert(transfer_id, cancel.clone());
@@ -2607,13 +2633,21 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
     spawn(inner, async move {
         let result = async {
             let album = client.lock().await.get_album(&album_id).await?;
-            let tracks = album
+            let mut tracks = album
                 .tracks
                 .as_ref()
                 .and_then(|tracks| tracks.items.clone())
                 .ok_or_else(|| anyhow::anyhow!("album has no tracks"))?;
             if tracks.is_empty() {
                 return Err(anyhow::anyhow!("album has no tracks"));
+            }
+            let original_total_tracks = tracks.len();
+            let fallback_disc_total = max_disc_number(&tracks);
+            if let Some(ids) = only_track_ids.as_ref() {
+                tracks.retain(|track| ids.contains(&track.id));
+            }
+            if tracks.is_empty() {
+                return Err(anyhow::anyhow!("no matching tracks to retry"));
             }
 
             let album_title = album.title.as_deref().unwrap_or("Unknown");
@@ -2635,7 +2669,16 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
                 .unwrap_or_else(|_| fallback_file_url(format));
             let audio = build_audio_profile(&preview, Some(&album), format);
             let folder = album_folder_path(&settings, "qobuz", &album_id, album_title, album_artist, &year, &audio);
-            emit_download_started(cb, ud, "album", &album_id, transfer_id, album_title, tracks.len());
+            emit_download_started(
+                cb,
+                ud,
+                "album",
+                &album_id,
+                transfer_id,
+                album_title,
+                tracks.len(),
+                format.id(),
+            );
 
             if settings.save_artwork {
                 let _ = prepare_cover_art(
@@ -2651,7 +2694,7 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
             let disc_total = album
                 .media_count
                 .filter(|count| *count > 0)
-                .unwrap_or_else(|| max_disc_number(&tracks));
+                .unwrap_or(fallback_disc_total);
             let shared_cover = if settings.embed_artwork {
                 prepare_cover_art(
                     cover_art_url(Some(&album)),
@@ -2664,6 +2707,7 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
                 None
             };
             let mut failed_tracks = 0usize;
+            let mut failed_items: Vec<FailedDownloadTrack> = Vec::new();
             for (index, track) in tracks.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     anyhow::bail!(CANCELLED_ERROR);
@@ -2737,7 +2781,7 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
                         &metadata_track,
                         &title,
                         disc_total,
-                        total_tracks as i32,
+                        original_total_tracks as i32,
                         None,
                         None,
                         lyrics.as_deref(),
@@ -2758,6 +2802,11 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
                         return Err(err);
                     }
                     failed_tracks += 1;
+                    failed_items.push(FailedDownloadTrack {
+                        track_id: metadata_track.id,
+                        title: title.clone(),
+                        error: err.to_string(),
+                    });
                     emit_download_progress(
                         cb,
                         ud,
@@ -2777,14 +2826,20 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
 
             cleanup_temporary_cover_art(shared_cover.clone(), settings.save_artwork).await;
 
-            Ok::<_, anyhow::Error>((folder, failed_tracks, total_tracks, album_title.to_string()))
+            Ok::<_, anyhow::Error>((
+                folder,
+                failed_tracks,
+                total_tracks,
+                album_title.to_string(),
+                failed_items,
+            ))
         }
         .await;
 
         download_cancels.lock().await.remove(&transfer_id);
 
         match result {
-            Ok((path, failed_tracks, total_tracks, label)) => emit_download_finished(
+            Ok((path, failed_tracks, total_tracks, label, failed_items)) => emit_download_finished(
                 cb,
                 ud,
                 "album",
@@ -2794,6 +2849,7 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
                 &path.to_string_lossy(),
                 total_tracks,
                 failed_tracks,
+                &failed_items,
             ),
             Err(e) if is_cancelled_error(&e) => emit_download_cancelled(cb, ud, "album", &album_id, transfer_id, &album_id),
             Err(e) => emit_download_failed(cb, ud, "album", &album_id, transfer_id, &e.to_string()),
@@ -2802,18 +2858,29 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn qobuz_backend_download_playlist(
+pub unsafe extern "C" fn qobuz_backend_download_album(
     ptr: *mut Backend,
-    playlist_id: i64,
+    album_id: *const c_char,
     format_id: i32,
     settings_json: *const c_char,
 ) {
     let inner = &(*ptr).0;
+    let format = Format::from_id(format_id);
+    let album_id = CStr::from_ptr(album_id).to_string_lossy().into_owned();
+    let settings = parse_download_settings(&CStr::from_ptr(settings_json).to_string_lossy());
+    start_album_download(inner, album_id, format, settings, None);
+}
+
+fn start_playlist_download(
+    inner: &BackendInner,
+    playlist_id: i64,
+    format: Format,
+    settings: DownloadSettings,
+    only_track_ids: Option<Vec<i64>>,
+) {
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
-    let format = Format::from_id(format_id);
-    let settings = parse_download_settings(&CStr::from_ptr(settings_json).to_string_lossy());
     let transfer_id = inner.next_transfer_id.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
     inner.download_cancels.blocking_lock().insert(transfer_id, cancel.clone());
@@ -2830,13 +2897,36 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
             if tracks.is_empty() {
                 return Err(anyhow::anyhow!("playlist has no tracks"));
             }
+            let original_total_tracks = tracks.len();
+            let indexed_tracks: Vec<(usize, _)> = tracks
+                .into_iter()
+                .enumerate()
+                .filter(|(_, track)| {
+                    only_track_ids
+                        .as_ref()
+                        .map_or(true, |ids| ids.contains(&track.id))
+                })
+                .collect();
+            if indexed_tracks.is_empty() {
+                return Err(anyhow::anyhow!("no matching tracks to retry"));
+            }
             let name = playlist.name.as_deref().unwrap_or("Unknown");
             let folder = playlist_folder_path(&settings, "qobuz", name);
-            emit_download_started(cb, ud, "playlist", &playlist_id.to_string(), transfer_id, name, tracks.len());
+            let total_tracks = indexed_tracks.len();
+            emit_download_started(
+                cb,
+                ud,
+                "playlist",
+                &playlist_id.to_string(),
+                transfer_id,
+                name,
+                total_tracks,
+                format.id(),
+            );
 
-            let total_tracks = tracks.len();
             let mut failed_tracks = 0usize;
-            for (index, track) in tracks.iter().enumerate() {
+            let mut failed_items: Vec<FailedDownloadTrack> = Vec::new();
+            for (index, (original_index, track)) in indexed_tracks.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     anyhow::bail!(CANCELLED_ERROR);
                 }
@@ -2857,7 +2947,7 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
                 let metadata_track = enrich_track_album_metadata(&client, base_track).await;
                 let title = track_title(&metadata_track);
                 let playlist_position = if settings.renumber_playlist_tracks {
-                    Some(index + 1)
+                    Some(*original_index + 1)
                 } else {
                     None
                 };
@@ -2945,7 +3035,7 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
                         &metadata_track,
                         &title,
                         playlist_disc_total,
-                        total_tracks as i32,
+                        original_total_tracks as i32,
                         Some(name),
                         playlist_position,
                         lyrics.as_deref(),
@@ -2966,6 +3056,11 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
                         return Err(err);
                     }
                     failed_tracks += 1;
+                    failed_items.push(FailedDownloadTrack {
+                        track_id: metadata_track.id,
+                        title: title.clone(),
+                        error: err.to_string(),
+                    });
                     emit_download_progress(
                         cb,
                         ud,
@@ -2983,14 +3078,20 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
                 }
             }
 
-            Ok::<_, anyhow::Error>((folder, failed_tracks, total_tracks, name.to_string()))
+            Ok::<_, anyhow::Error>((
+                folder,
+                failed_tracks,
+                total_tracks,
+                name.to_string(),
+                failed_items,
+            ))
         }
         .await;
 
         download_cancels.lock().await.remove(&transfer_id);
 
         match result {
-            Ok((path, failed_tracks, total_tracks, label)) => emit_download_finished(
+            Ok((path, failed_tracks, total_tracks, label, failed_items)) => emit_download_finished(
                 cb,
                 ud,
                 "playlist",
@@ -3000,11 +3101,88 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
                 &path.to_string_lossy(),
                 total_tracks,
                 failed_tracks,
+                &failed_items,
             ),
             Err(e) if is_cancelled_error(&e) => emit_download_cancelled(cb, ud, "playlist", &playlist_id.to_string(), transfer_id, &playlist_id.to_string()),
             Err(e) => emit_download_failed(cb, ud, "playlist", &playlist_id.to_string(), transfer_id, &e.to_string()),
         }
     });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_download_playlist(
+    ptr: *mut Backend,
+    playlist_id: i64,
+    format_id: i32,
+    settings_json: *const c_char,
+) {
+    let inner = &(*ptr).0;
+    let format = Format::from_id(format_id);
+    let settings = parse_download_settings(&CStr::from_ptr(settings_json).to_string_lossy());
+    start_playlist_download(inner, playlist_id, format, settings, None);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_retry_download(
+    ptr: *mut Backend,
+    kind: *const c_char,
+    id: *const c_char,
+    format_id: i32,
+    track_ids_json: *const c_char,
+    settings_json: *const c_char,
+) {
+    let inner = &(*ptr).0;
+    let kind = CStr::from_ptr(kind).to_string_lossy().into_owned();
+    let id = CStr::from_ptr(id).to_string_lossy().into_owned();
+    let ids_json = CStr::from_ptr(track_ids_json).to_string_lossy();
+    let track_ids: Vec<i64> = match serde_json::from_str(&ids_json) {
+        Ok(ids) => ids,
+        Err(e) => {
+            call_cb(inner.cb, inner.ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
+            return;
+        }
+    };
+    let track_ids: Vec<i64> = track_ids.into_iter().filter(|id| *id > 0).collect();
+    if track_ids.is_empty() {
+        call_cb(
+            inner.cb,
+            inner.ud,
+            EV_GENERIC_ERR,
+            &err_json("no failed tracks to retry"),
+        );
+        return;
+    }
+    let format = Format::from_id(format_id);
+    let settings = parse_download_settings(&CStr::from_ptr(settings_json).to_string_lossy());
+    match kind.as_str() {
+        "album" => start_album_download(inner, id, format, settings, Some(track_ids)),
+        "playlist" => match id.parse::<i64>() {
+            Ok(playlist_id) => {
+                start_playlist_download(inner, playlist_id, format, settings, Some(track_ids))
+            }
+            Err(e) => call_cb(inner.cb, inner.ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
+        },
+        "track" => {
+            let track_id = id.parse::<i64>().ok().or_else(|| track_ids.first().copied());
+            match track_id {
+                Some(track_id) if track_id > 0 => {
+                    start_track_download(inner, track_id, format, settings)
+                }
+                _ => call_cb(
+                    inner.cb,
+                    inner.ud,
+                    EV_GENERIC_ERR,
+                    &err_json("invalid track id for retry"),
+                ),
+            }
+        }
+        _ => call_cb(
+            inner.cb,
+            inner.ud,
+            EV_GENERIC_ERR,
+            &err_json("unsupported download kind for retry"),
+        ),
+    }
 }
 
 #[no_mangle]

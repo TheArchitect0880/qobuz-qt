@@ -231,6 +231,59 @@ int main(int argc, char **argv)
               "previous still points to the track before play now");
     }
 
+    // Queue state survives a restart with current position, upcoming order,
+    // and shuffle settings intact.
+    {
+        PlayQueue q;
+        const quint64 start = q.setContext(tracks({1, 2, 3, 4}), 1);
+        check(q.commitEntry(start), "persistence test start commits");
+        q.playNext(track(9));
+        q.addToQueue(track(7));
+        q.setShuffle(true);
+        const QJsonObject state = q.toJson();
+        const int savedCurrent = q.currentIndex();
+        const QVector<int> savedUpcoming = ids(q.upcomingEntries());
+
+        PlayQueue restored;
+        check(restored.restoreFromJson(state), "saved queue state restores");
+        check(restored.currentId() == q.currentId()
+                  && restored.currentIndex() == savedCurrent,
+              "restored queue keeps the current entry");
+        check(ids(restored.upcomingEntries()) == savedUpcoming,
+              "restored queue keeps exact upcoming order");
+        check(restored.shuffleEnabled(), "restored queue keeps shuffle mode");
+        check(restored.totalSize() == q.totalSize(),
+              "restored queue keeps played history for Previous");
+        check(restored.peekPreviousEntry().track["id"].toInt() == 1,
+              "restored queue keeps the previous track");
+    }
+
+    // A context whose start entry was selected but never played stays pending.
+    {
+        PlayQueue q;
+        const quint64 pending = q.setContext(tracks({5, 6}), 1);
+        PlayQueue restored;
+        check(restored.restoreFromJson(q.toJson()),
+              "pending-start queue state restores");
+        check(!restored.hasCurrent(), "pending start is restored without playing");
+        check(restored.startEntryUid() == pending
+                  && restored.trackForEntry(restored.startEntryUid())["id"].toInt() == 6,
+              "pending start restores the selected track");
+    }
+
+    // Malformed saved state is rejected without wiping an existing queue.
+    {
+        PlayQueue q;
+        const quint64 start = q.setContext(tracks({1}), 0);
+        check(q.commitEntry(start), "malformed persistence fixture commits");
+        check(!q.restoreFromJson(QJsonObject{
+                  {"version", 1},
+                  {"entries", QJsonArray()},
+              }),
+              "empty persisted queue state is rejected");
+        check(q.currentId() == 1, "rejected state leaves the queue intact");
+    }
+
     // Sign-out clearing empties the queue and invalidates queued entry ids.
     {
         PlayQueue q;

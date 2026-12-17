@@ -40,6 +40,10 @@ public:
     /// Clear the whole queue (used on sign-out).
     void clear();
 
+    /// Serialize/restore the queue for remembering it between launches.
+    QJsonObject toJson() const;
+    bool restoreFromJson(const QJsonObject &state);
+
     /// Remove one upcoming entry by uid.
     void removeUpcoming(quint64 entryUid);
 

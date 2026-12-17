@@ -8,6 +8,8 @@
 #include <QPushButton>
 #include <QScrollBar>
 #include <QShowEvent>
+#include <QSignalBlocker>
+#include <QLineEdit>
 #include <QTimer>
 
 MainContent::MainContent(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
@@ -51,9 +53,41 @@ MainContent::MainContent(QobuzBackend *backend, PlayQueue *queue, QWidget *paren
 
     m_header = new TrackContextHeader(tracksPage);
     m_header->hide();
+    m_playlistFilterBar = new QWidget(tracksPage);
+    auto *filterLayout = new QHBoxLayout(m_playlistFilterBar);
+    filterLayout->setContentsMargins(12, 5, 12, 5);
+    filterLayout->setSpacing(8);
+    m_playlistFilter = new QLineEdit(m_playlistFilterBar);
+    m_playlistFilter->setPlaceholderText(tr("Find in playlist..."));
+    m_playlistFilter->setClearButtonEnabled(true);
+    m_playlistFilter->setAccessibleName(tr("Filter playlist tracks"));
+    m_playlistFilterCount = new QLabel(m_playlistFilterBar);
+    m_playlistFilterCount->setStyleSheet(QStringLiteral("color: #999999;"));
+    m_playlistFilterCount->hide();
+    filterLayout->addWidget(m_playlistFilter, 1);
+    filterLayout->addWidget(m_playlistFilterCount);
+    m_playlistFilterBar->hide();
     m_tracks = new List::Tracks(m_backend, queue, tracksPage);
     tracksLayout->addWidget(m_header);
+    tracksLayout->addWidget(m_playlistFilterBar);
     tracksLayout->addWidget(m_tracks, 1);
+    connect(m_playlistFilter, &QLineEdit::textChanged, this,
+            [this](const QString &text) {
+        m_tracks->setFilterText(text);
+    });
+    connect(m_tracks, &List::Tracks::filterChanged, this,
+            [this](int visible, int total) {
+        if (!m_playlistFilter || !m_playlistFilterCount)
+            return;
+        if (m_playlistFilter->text().trimmed().isEmpty()) {
+            m_playlistFilterCount->hide();
+            return;
+        }
+        m_playlistFilterCount->setText(visible == 0
+            ? tr("No matching tracks")
+            : tr("%1 of %2 tracks").arg(visible).arg(total));
+        m_playlistFilterCount->show();
+    });
 
     connect(m_tracks->verticalScrollBar(), &QScrollBar::valueChanged, this,
             [this](int) { maybeAutoLoadMoreFavTracks(); });
@@ -190,7 +224,28 @@ MainContent::MainContent(QobuzBackend *backend, PlayQueue *queue, QWidget *paren
     connect(m_awardsView, &AwardsView::albumFavoriteToggled, this, &MainContent::albumFavoriteToggled);
 }
 
-void MainContent::showWelcome()       { m_stack->setCurrentIndex(PageWelcome); }
+void MainContent::showWelcome()
+{
+    hidePlaylistFilter();
+    m_stack->setCurrentIndex(PageWelcome);
+}
+
+void MainContent::hidePlaylistFilter()
+{
+    if (!m_playlistFilterBar)
+        return;
+    m_playlistFilterBar->hide();
+    if (m_playlistFilter) {
+        const QSignalBlocker blocker(m_playlistFilter);
+        m_playlistFilter->clear();
+    }
+    if (m_playlistFilterCount) {
+        m_playlistFilterCount->clear();
+        m_playlistFilterCount->hide();
+    }
+    if (m_tracks)
+        m_tracks->setFilterText(QString());
+}
 
 void MainContent::showAlbum(const QJsonObject &album)
 {
@@ -207,6 +262,15 @@ void MainContent::showPlaylist(const QJsonObject &playlist, bool isFollowed, boo
 {
     hideFavTracksChrome();
     m_header->setPlaylist(playlist, isFollowed, isOwned);
+    if (m_playlistFilterBar) {
+        {
+            const QSignalBlocker blocker(m_playlistFilter);
+            m_playlistFilter->clear();
+        }
+        m_playlistFilterCount->clear();
+        m_playlistFilterCount->hide();
+        m_playlistFilterBar->show();
+    }
     m_tracks->loadPlaylist(playlist);
     m_stack->setCurrentIndex(PageTracks);
 }
@@ -218,6 +282,7 @@ void MainContent::hideFavTracksChrome()
     m_favTracksFooter->hide();
     m_favTracksLoadingMore = false;
     m_favTracksLoadMoreFailed = false;
+    hidePlaylistFilter();
 }
 
 void MainContent::maybeAutoLoadMoreFavTracks()
@@ -279,6 +344,7 @@ void MainContent::updateFavTracksFooter()
 void MainContent::showFavTracksLoading()
 {
     m_header->hide();
+    hidePlaylistFilter();
     m_tracks->loadTracks(QJsonArray());
     m_favTracksNextOffset = 0;
     m_favTracksTotal = 0;
@@ -295,6 +361,7 @@ void MainContent::showFavTracksLoading()
 void MainContent::showFavTracksError(const QString &error)
 {
     m_header->hide();
+    hidePlaylistFilter();
     m_tracks->loadTracks(QJsonArray());
     m_favTracksHeader->show();
     m_favTracksCount->setText(QString());

@@ -25,6 +25,7 @@
 #include <QMessageBox>
 #include <QTimer>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QCloseEvent>
 #include <QEvent>
 #include <QKeyEvent>
@@ -51,6 +52,20 @@ MainWindow::MainWindow(QobuzBackend *backend, QWidget *parent)
             this, [this](const QString &message) {
         statusBar()->showMessage(message, 6000);
     });
+    m_queueSaveTimer = new QTimer(this);
+    m_queueSaveTimer->setSingleShot(true);
+    m_queueSaveTimer->setInterval(300);
+    connect(m_queueSaveTimer, &QTimer::timeout, this, &MainWindow::saveQueueState);
+    connect(m_queue, &PlayQueue::queueChanged, this, &MainWindow::scheduleQueueSave);
+    m_queuePositionTimer = new QTimer(this);
+    m_queuePositionTimer->setInterval(5000);
+    connect(m_queuePositionTimer, &QTimer::timeout, this, [this] {
+        if (m_signedIn && m_queue->totalSize() > 0
+            && m_backend->state() != 0) {
+            scheduleQueueSave();
+        }
+    });
+    m_queuePositionTimer->start();
 
     // Scrobbler listens to backend playback lifecycle signals.
     setupScrobbler();
@@ -333,6 +348,8 @@ void MainWindow::saveWindowLayout() const
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    if (m_signedIn)
+        saveQueueState();
     saveWindowLayout();
     QMainWindow::closeEvent(event);
 }
@@ -809,6 +826,23 @@ void MainWindow::connectToolbarSignals()
             this, [this](quint64 transferId) { m_backend->cancelDownload(transferId); });
     connect(m_transfersPanel, &TransfersPanel::cancelAllTransfersRequested,
             this, [this] { m_backend->cancelAllDownloads(); });
+    connect(m_transfersPanel, &TransfersPanel::retryFailedRequested,
+            this, [this](const QJsonObject &info) {
+        const QString kind = info["kind"].toString();
+        const QString id = info["id"].toString();
+        const QJsonArray trackIds = info["track_ids"].toArray();
+        if (kind.isEmpty() || id.isEmpty() || trackIds.isEmpty())
+            return;
+        const int formatId = info["format_id"].toInt() > 0
+            ? info["format_id"].toInt()
+            : AppSettings::instance().downloadFormat();
+        m_backend->retryDownload(kind, id, trackIds, formatId);
+        statusBar()->showMessage(
+            trackIds.size() == 1
+                ? tr("Retrying failed track…")
+                : tr("Retrying %1 failed tracks…").arg(trackIds.size()),
+            4000);
+    });
     m_toolBar->setQueueToggleChecked(m_queuePanel->isVisible());
     m_toolBar->setSearchToggleChecked(m_sidePanel->isVisible());
     m_toolBar->setTransfersToggleChecked(m_transfersPanel->isVisible());
@@ -826,6 +860,8 @@ void MainWindow::connectToolbarSignals()
             this, [this](qint64 trackId) { setTrackFavorite(trackId, false); });
     connect(m_toolBar, &MainToolBar::backRequested, this, &MainWindow::goBack);
     connect(m_toolBar, &MainToolBar::forwardRequested, this, &MainWindow::goForward);
+    connect(m_playbackController, &PlaybackController::restoreSeekRequested,
+            m_toolBar, &MainToolBar::holdSeekTarget);
 }
 
 void MainWindow::setupMenuBar()
@@ -962,6 +998,85 @@ void MainWindow::continueRestoredSession()
     const QString name = AppSettings::instance().displayName();
     statusBar()->showMessage(tr("Signed in as %1").arg(
         name.isEmpty() ? AppSettings::instance().userEmail() : name));
+    restoreQueueState();
+}
+
+void MainWindow::restoreQueueState()
+{
+    if (m_queueStateRestored)
+        return;
+    m_queueStateRestored = true;
+    AppSettings &settings = AppSettings::instance();
+    const QByteArray stored = settings.playbackQueueState();
+    if (stored.isEmpty())
+        return;
+    const QByteArray raw = qUncompress(stored);
+    if (raw.isEmpty()) {
+        settings.clearPlaybackQueueState();
+        return;
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(raw);
+    if (!doc.isObject()) {
+        settings.clearPlaybackQueueState();
+        return;
+    }
+    QJsonObject state = doc.object();
+    const qint64 savedUser = static_cast<qint64>(state["user_id"].toDouble());
+    const qint64 currentUser = settings.userId();
+    if (savedUser > 0 && currentUser > 0 && savedUser != currentUser) {
+        settings.clearPlaybackQueueState();
+        return;
+    }
+    const quint64 savedPosition = static_cast<quint64>(
+        qMax<qint64>(0, static_cast<qint64>(state["position_ms"].toDouble())));
+    state.remove(QStringLiteral("position_ms"));
+    state.remove(QStringLiteral("user_id"));
+
+    m_suppressQueueSaves = true;
+    const bool restored = m_queue->restoreFromJson(state);
+    m_suppressQueueSaves = false;
+    if (!restored) {
+        settings.clearPlaybackQueueState();
+        return;
+    }
+    if (m_queue->hasCurrent()) {
+        const QJsonObject current = m_queue->current();
+        m_toolBar->setCurrentTrack(current);
+        m_contextView->setRestoredTrack(current);
+        m_restoredPositionMs = savedPosition;
+        if (savedPosition > 0) {
+            m_playbackController->restorePosition(
+                m_queue->currentEntryUid(), savedPosition);
+        }
+    }
+    statusBar()->showMessage(tr("Queue restored — press Play to resume"), 6000);
+}
+
+void MainWindow::scheduleQueueSave()
+{
+    if (m_suppressQueueSaves || !m_queueSaveTimer)
+        return;
+    m_queueSaveTimer->start();
+}
+
+void MainWindow::saveQueueState()
+{
+    if (m_suppressQueueSaves)
+        return;
+    AppSettings &settings = AppSettings::instance();
+    if (!m_signedIn || m_queue->totalSize() == 0) {
+        settings.clearPlaybackQueueState();
+        return;
+    }
+    QJsonObject state = m_queue->toJson();
+    // Idle after EOF/stop has no resumable position; only a just-restored
+    // queue keeps its saved target while waiting for Play.
+    const quint64 position = m_backend->state() == 0
+        ? m_restoredPositionMs : m_backend->positionMs();
+    state["position_ms"] = static_cast<qint64>(position);
+    state["user_id"] = settings.userId();
+    const QByteArray raw = QJsonDocument(state).toJson(QJsonDocument::Compact);
+    settings.setPlaybackQueueState(qCompress(raw, 6));
 }
 
 void MainWindow::handleAuthRefreshSuccess(const QString &token,
@@ -1066,7 +1181,12 @@ void MainWindow::clearUserData()
 {
     m_backend->invalidatePendingNavigation();
     m_playbackController->stop();
+    m_playbackController->restorePosition(0, 0);
+    m_restoredPositionMs = 0;
+    if (m_queueSaveTimer)
+        m_queueSaveTimer->stop();
     m_queue->clear();
+    AppSettings::instance().clearPlaybackQueueState();
     m_library->clearUserData();
 
     m_favTrackIds.clear();
@@ -1213,6 +1333,7 @@ void MainWindow::onLoginSuccess(const QString &token, const QString &refreshToke
     m_backend->getFavTracks(0, 500);
     m_backend->getFavAlbums(0, 100);
     m_backend->getFavArtists(0, 100);
+    restoreQueueState();
 }
 
 void MainWindow::onLoginError(const QString &error)
@@ -1222,6 +1343,7 @@ void MainWindow::onLoginError(const QString &error)
 
 void MainWindow::onTrackChanged(const QJsonObject &track)
 {
+    m_restoredPositionMs = 0;
     // Update playing row highlight in the track lists
     const qint64 id = static_cast<qint64>(track["id"].toDouble());
     m_content->tracksList()->setPlayingTrackId(id);

@@ -55,6 +55,7 @@ namespace Context
         explicit View(QobuzBackend *backend, QWidget *parent = nullptr);
 
         void clearTrack();
+        void setRestoredTrack(const QJsonObject &track) { onTrackChanged(track); }
         void setLyricsVisible(bool visible);
         void setFavTrackIds(const QSet<qint64> &ids) { m_favTrackIds = ids; updateFavButton(); }
         void addFavTrackId(qint64 id) { m_favTrackIds.insert(id); updateFavButton(); }

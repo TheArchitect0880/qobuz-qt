@@ -113,6 +113,23 @@ public:
     bool downloadFetchLyrics() const { return m_settings.value("downloads/fetch_lyrics", true).toBool(); }
     void setDownloadFetchLyrics(bool v) { m_settings.setValue("downloads/fetch_lyrics", v); }
 
+    // Compressed JSON for the persisted playback queue and position.
+    QByteArray playbackQueueState() const
+    {
+        return m_settings.value("playback/queue_state").toByteArray();
+    }
+    void setPlaybackQueueState(const QByteArray &state)
+    {
+        if (state.isEmpty())
+            m_settings.remove("playback/queue_state");
+        else
+            m_settings.setValue("playback/queue_state", state);
+    }
+    void clearPlaybackQueueState()
+    {
+        m_settings.remove("playback/queue_state");
+    }
+
     // --- Last.fm ---
     bool    lastFmEnabled()   const  { return m_settings.value("lastfm/enabled", false).toBool(); }
     void    setLastFmEnabled(bool v) { m_settings.setValue("lastfm/enabled", v); }

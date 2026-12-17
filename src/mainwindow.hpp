@@ -30,6 +30,7 @@ class LyricsDock;
 class QCloseEvent;
 class QEvent;
 class QAction;
+class QTimer;
 
 class MainWindow : public QMainWindow
 {
@@ -94,6 +95,11 @@ private:
     bool m_rememberLogin = true;
     bool m_signedIn = false;
     bool m_loginDialogOpen = false;
+    QTimer *m_queueSaveTimer = nullptr;
+    QTimer *m_queuePositionTimer = nullptr;
+    quint64 m_restoredPositionMs = 0;
+    bool m_suppressQueueSaves = false;
+    bool m_queueStateRestored = false;
 
     enum class NavType {
         Welcome,
@@ -155,6 +161,9 @@ private:
     void connectToolbarSignals();
     void tryRestoreSession();
     void continueRestoredSession();
+    void restoreQueueState();
+    void scheduleQueueSave();
+    void saveQueueState();
     void openLoginDialog(const QString &message = QString());
     void signOut();
     void handleAuthRefreshSuccess(const QString &token, const QString &refreshToken, qint64 expiresAt);

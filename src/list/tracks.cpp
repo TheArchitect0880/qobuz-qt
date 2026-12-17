@@ -43,6 +43,16 @@ Tracks::Tracks(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
         for (int row : m_model->discHeaderRows())
             setFirstColumnSpanned(row, {}, true);
         setSortingEnabled(!m_model->hasMultipleDiscs());
+        applyFilter();
+    });
+    connect(m_model, &QAbstractItemModel::rowsInserted, this, [this] {
+        applyFilter();
+    });
+    connect(m_model, &QAbstractItemModel::rowsRemoved, this, [this] {
+        applyFilter();
+    });
+    connect(m_model, &QAbstractItemModel::layoutChanged, this, [this] {
+        applyFilter();
     });
     connect(verticalScrollBar(), &QScrollBar::valueChanged,
             this, [this](int) { maybeLoadMorePlaylistTracks(); });
@@ -114,6 +124,7 @@ void Tracks::loadTracks(const QJsonArray &tracks)
 {
     setPlaylistContext(0);
     clearPendingPlay();
+    setFilterText(QString());
     setColumnHidden(TrackListModel::ColAlbum, false);
     m_model->setTracks(tracks, false, /*useSequential=*/true);
 }
@@ -129,6 +140,7 @@ void Tracks::loadAlbum(const QJsonObject &album)
 {
     setPlaylistContext(0);
     clearPendingPlay();
+    setFilterText(QString());
     setColumnHidden(TrackListModel::ColAlbum, true);
     const QJsonArray items = album["tracks"].toObject()["items"].toArray();
     m_model->setTracks(items); // album: use track_number
@@ -137,6 +149,7 @@ void Tracks::loadAlbum(const QJsonObject &album)
 void Tracks::loadPlaylist(const QJsonObject &playlist)
 {
     clearPendingPlay();
+    setFilterText(QString());
     setColumnHidden(TrackListModel::ColAlbum, false);
     const qint64 id     = static_cast<qint64>(playlist["id"].toDouble());
     const qint64 ownId  = static_cast<qint64>(playlist["owner"].toObject()["id"].toDouble());
@@ -191,8 +204,78 @@ void Tracks::loadSearchTracks(const QJsonArray &tracks)
 {
     setPlaylistContext(0);
     clearPendingPlay();
+    setFilterText(QString());
     setColumnHidden(TrackListModel::ColAlbum, false);
     m_model->setTracks(tracks, false, /*useSequential=*/true);
+}
+
+void Tracks::setFilterText(const QString &text)
+{
+    const QString needle = text.trimmed();
+    if (needle == m_filterText)
+        return;
+    m_filterText = needle;
+    applyFilter();
+}
+
+void Tracks::applyFilter()
+{
+    if (!m_model)
+        return;
+    const int rows = m_model->rowCount();
+    const bool active = !m_filterText.isEmpty();
+    QVector<bool> visibleRows(rows, false);
+    int visibleTracks = 0;
+    int totalTracks = 0;
+
+    for (int row = 0; row < rows; ++row) {
+        const TrackItem &item = m_model->trackAt(row);
+        if (item.isDiscHeader)
+            continue;
+        ++totalTracks;
+        const bool match = !active
+            || item.title.contains(m_filterText, Qt::CaseInsensitive)
+            || item.artist.contains(m_filterText, Qt::CaseInsensitive)
+            || item.album.contains(m_filterText, Qt::CaseInsensitive);
+        visibleRows[row] = match;
+        if (match)
+            ++visibleTracks;
+    }
+    if (active) {
+        for (int row = 0; row < rows; ++row) {
+            if (!m_model->trackAt(row).isDiscHeader)
+                continue;
+            bool showHeader = false;
+            for (int next = row + 1; next < rows; ++next) {
+                if (m_model->trackAt(next).isDiscHeader)
+                    break;
+                if (visibleRows[next]) {
+                    showHeader = true;
+                    break;
+                }
+            }
+            visibleRows[row] = showHeader;
+        }
+    }
+
+    for (int row = 0; row < rows; ++row)
+        setRowHidden(row, QModelIndex(), !visibleRows[row]);
+
+    if (selectionModel()) {
+        const QModelIndexList selected = selectionModel()->selectedRows();
+        for (const QModelIndex &index : selected) {
+            if (index.isValid() && index.row() >= 0 && index.row() < rows
+                && !visibleRows[index.row()]) {
+                selectionModel()->select(
+                    index,
+                    QItemSelectionModel::Deselect | QItemSelectionModel::Rows);
+            }
+        }
+    }
+
+    m_visibleTrackCount = visibleTracks;
+    m_totalTrackCount = totalTracks;
+    emit filterChanged(m_visibleTrackCount, m_totalTrackCount);
 }
 
 void Tracks::setPlaylistContext(qint64 playlistId, bool isOwned)

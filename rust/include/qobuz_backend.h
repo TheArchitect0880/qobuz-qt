@@ -170,6 +170,7 @@ void qobuz_backend_remove_fav_artist(QobuzBackendOpaque *backend, int64_t artist
 void qobuz_backend_download_track(QobuzBackendOpaque *backend, int64_t track_id, int32_t format_id, const char *settings_json);
 void qobuz_backend_download_album(QobuzBackendOpaque *backend, const char *album_id, int32_t format_id, const char *settings_json);
 void qobuz_backend_download_playlist(QobuzBackendOpaque *backend, int64_t playlist_id, int32_t format_id, const char *settings_json);
+void qobuz_backend_retry_download(QobuzBackendOpaque *backend, const char *kind, const char *id, int32_t format_id, const char *track_ids_json, const char *settings_json);
 void qobuz_backend_cancel_download(QobuzBackendOpaque *backend, uint64_t transfer_id);
 void qobuz_backend_cancel_all_downloads(QobuzBackendOpaque *backend);
 

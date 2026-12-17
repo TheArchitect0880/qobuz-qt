@@ -159,7 +159,77 @@ void PlayQueue::clear()
     m_queue.clear();
     m_index = -1;
     m_startIndex = 0;
+    m_shuffle = false;
     emit queueChanged();
+}
+
+QJsonObject PlayQueue::toJson() const
+{
+    QJsonArray entries;
+    for (const QueueEntry &entry : m_queue) {
+        entries.append(QJsonObject{
+            {"uid", static_cast<qint64>(entry.uid)},
+            {"track", entry.track},
+            {"play_next", entry.playNext},
+            {"explicit_addition", entry.explicitAddition},
+        });
+    }
+    return QJsonObject{
+        {"version", 1},
+        {"entries", entries},
+        {"current_index", m_index},
+        {"start_index", m_startIndex},
+        {"shuffle", m_shuffle},
+    };
+}
+
+bool PlayQueue::restoreFromJson(const QJsonObject &state)
+{
+    if (state["version"].toInt() != 1)
+        return false;
+    const QJsonArray entries = state["entries"].toArray();
+    if (entries.isEmpty())
+        return false;
+
+    QVector<QueueEntry> restored;
+    restored.reserve(entries.size());
+    quint64 maxUid = 0;
+    for (const QJsonValue &value : entries) {
+        const QJsonObject obj = value.toObject();
+        const QJsonObject track = obj["track"].toObject();
+        if (track.isEmpty() || !track["streamable"].toBool(true))
+            continue;
+        QueueEntry entry;
+        entry.track = track;
+        entry.playNext = obj["play_next"].toBool();
+        entry.explicitAddition = obj["explicit_addition"].toBool();
+        const quint64 persistedUid = static_cast<quint64>(
+            obj["uid"].toDouble());
+        entry.uid = persistedUid > 0 && persistedUid > maxUid
+            ? persistedUid : maxUid + 1;
+        maxUid = qMax(maxUid, entry.uid);
+        restored.append(entry);
+    }
+    if (restored.isEmpty())
+        return false;
+
+    const int savedCurrent = state["current_index"].toInt(-1);
+    const int savedStart = state["start_index"].toInt(0);
+    const bool savedShuffle = state["shuffle"].toBool(false);
+
+    ++m_contextGeneration;
+    m_queue = restored;
+    m_nextUid = maxUid + 1;
+    m_shuffle = savedShuffle;
+    if (savedCurrent >= 0 && savedCurrent < m_queue.size()) {
+        m_index = savedCurrent;
+        m_startIndex = m_index;
+    } else {
+        m_index = -1;
+        m_startIndex = qBound(0, savedStart, m_queue.size());
+    }
+    emit queueChanged();
+    return true;
 }
 
 void PlayQueue::removeUpcoming(quint64 entryUid)

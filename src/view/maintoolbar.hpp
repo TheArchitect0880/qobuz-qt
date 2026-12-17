@@ -25,6 +25,7 @@ public:
 
     void setPlaying(bool playing);
     void setCurrentTrack(const QJsonObject &track);
+    void holdSeekTarget(quint64 targetMs);
     void updateProgress(quint64 position, quint64 duration);
     void setQueueToggleChecked(bool checked);
     void setSearchToggleChecked(bool checked);
@@ -101,6 +102,7 @@ private:
     bool        m_playing = false;
     bool        m_seeking = false;
     bool        m_seekPending = false;
+    bool        m_restoreSeekHold = false;
     quint64     m_pendingSeekTarget = 0;
     qint64      m_pendingSeekStartedMs = 0;
 

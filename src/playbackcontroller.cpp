@@ -106,6 +106,16 @@ void PlaybackController::reloadPlaybackOptions()
     }
 }
 
+void PlaybackController::restorePosition(quint64 entryUid, quint64 positionMs)
+{
+    m_restoreEntryUid = entryUid;
+    m_restorePositionMs = entryUid > 0 ? positionMs : 0;
+    if (entryUid == 0 || positionMs == 0) {
+        m_restoreEntryUid = 0;
+        m_restorePositionMs = 0;
+    }
+}
+
 void PlaybackController::beginPlay(quint64 entryUid)
 {
     const QJsonObject track = m_queue->trackForEntry(entryUid);
@@ -114,6 +124,10 @@ void PlaybackController::beginPlay(quint64 entryUid)
     const qint64 trackId = static_cast<qint64>(track["id"].toDouble());
     if (trackId <= 0)
         return;
+    if (m_restoreEntryUid != 0 && entryUid != m_restoreEntryUid) {
+        m_restoreEntryUid = 0;
+        m_restorePositionMs = 0;
+    }
 
     cancelPending();
     invalidatePrefetch(true);
@@ -288,6 +302,14 @@ void PlaybackController::onPlaybackStarted(quint64 requestId, qint64 trackId)
     m_playingEntryUid = entryUid;
     m_position = 0;
     m_duration = 0;
+    if (entryUid == m_restoreEntryUid && m_restorePositionMs > 0) {
+        const quint64 target = m_restorePositionMs;
+        m_restoreEntryUid = 0;
+        m_restorePositionMs = 0;
+        m_position = target / 1000;
+        m_backend->seekMs(target);
+        emit restoreSeekRequested(target);
+    }
 }
 
 void PlaybackController::onPlaybackFinished(quint64 requestId, qint64 /*trackId*/,

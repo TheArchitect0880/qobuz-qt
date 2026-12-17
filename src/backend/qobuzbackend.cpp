@@ -442,6 +442,20 @@ void QobuzBackend::downloadPlaylist(qint64 playlistId, int formatId)
     qobuz_backend_download_playlist(m_backend, playlistId, formatId, json.constData());
 }
 
+void QobuzBackend::retryDownload(const QString &kind, const QString &id,
+                                 const QJsonArray &trackIds, int formatId)
+{
+    const QByteArray idsJson = QJsonDocument(trackIds).toJson(QJsonDocument::Compact);
+    const QByteArray settingsJson = buildDownloadSettingsJson();
+    qobuz_backend_retry_download(
+        m_backend,
+        kind.toUtf8().constData(),
+        id.toUtf8().constData(),
+        formatId,
+        idsJson.constData(),
+        settingsJson.constData());
+}
+
 void QobuzBackend::cancelDownload(quint64 transferId)
 {
     qobuz_backend_cancel_download(m_backend, transferId);

@@ -248,6 +248,43 @@ set_tests_properties(playlist_library_test PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
+add_executable(playlist_filter_test
+    tests/playlist_filter_test.cpp
+    src/backend/qobuzbackend.hpp
+    src/list/tracks.cpp
+    src/list/tracks.hpp
+    src/model/tracklistmodel.cpp
+    src/model/tracklistmodel.hpp
+    src/playqueue.cpp
+    src/playqueue.hpp
+    src/util/album.hpp
+    src/util/albumqueuehelper.hpp
+    src/util/settings.hpp
+    src/util/trackinfo.hpp
+)
+target_include_directories(playlist_filter_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/include"
+)
+target_link_libraries(playlist_filter_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
+add_test(NAME playlist_filter_test COMMAND playlist_filter_test)
+set_tests_properties(playlist_filter_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+)
+
+add_executable(transfers_retry_test
+    tests/transfers_retry_test.cpp
+    src/view/transferspanel.cpp
+    src/view/transferspanel.hpp
+    src/util/icon.hpp
+)
+target_include_directories(transfers_retry_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(transfers_retry_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
+add_test(NAME transfers_retry_test COMMAND transfers_retry_test)
+set_tests_properties(transfers_retry_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+)
+
 add_executable(lyricsdock_test
     tests/lyricsdock_test.cpp
     src/backend/qobuzbackend.hpp

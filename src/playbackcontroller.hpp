@@ -23,10 +23,12 @@ public:
     void togglePlayPause();
     void stop();
     void reloadPlaybackOptions();
+    void restorePosition(quint64 entryUid, quint64 positionMs);
 
 signals:
     void errorOccurred(const QString &message);
     void playbackRequested();
+    void restoreSeekRequested(quint64 positionMs);
 
 private slots:
     void onPlaybackStarted(quint64 requestId, qint64 trackId);
@@ -74,6 +76,8 @@ private:
 
     quint64 m_position = 0;
     quint64 m_duration = 0;
+    quint64 m_restoreEntryUid = 0;
+    quint64 m_restorePositionMs = 0;
     QVector<RecentTrackSeed> m_recentTracks;
 
     void beginPlay(quint64 entryUid);

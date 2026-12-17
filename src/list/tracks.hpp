@@ -51,6 +51,12 @@ namespace List
         int verticalScrollPosition() const;
         void restoreViewState(qint64 trackId, int scrollPosition);
 
+        /// Filter visible tracks without changing model order or playback context.
+        void setFilterText(const QString &text);
+        QString filterText() const { return m_filterText; }
+        int visibleTrackCount() const { return m_visibleTrackCount; }
+        int totalTrackCount() const { return m_totalTrackCount; }
+
     signals:
         void playTrackRequested(qint64 trackId);
         void downloadTracksRequested(const QVector<qint64> &trackIds);
@@ -59,6 +65,7 @@ namespace List
         void favTrackRequested(qint64 trackId, bool favorite);
         void albumRequested(const QString &albumId);
         void artistRequested(qint64 artistId);
+        void filterChanged(int visibleCount, int totalCount);
 
     private:
         TrackListModel   *m_model   = nullptr;
@@ -77,9 +84,13 @@ namespace List
         qint64          m_pendingPlayTrackId = 0;
         quint64         m_pendingContextGeneration = 0;
         QVector<QPair<qint64, QString>> m_userPlaylists;
+        QString         m_filterText;
+        int             m_visibleTrackCount = 0;
+        int             m_totalTrackCount = 0;
 
         void maybeLoadMorePlaylistTracks();
         void clearPendingPlay();
+        void applyFilter();
 
         void onDoubleClicked(const QModelIndex &index);
         void onContextMenu(const QPoint &pos);
