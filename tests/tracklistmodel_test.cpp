@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QPersistentModelIndex>
 #include <QVector>
 #include <cstdio>
 
@@ -69,6 +70,25 @@ int main(int argc, char **argv)
           "remaining duplicate keeps its own playlist-track id");
     check(!model.removeTrackByPlaylistId(999),
           "unknown playlist-track id is a no-op");
+
+    // Sorting/re-appending keeps a selection attached to the same occurrence.
+    {
+        TrackListModel sorted;
+        sorted.setTracks(QJsonArray{track(1, 201, QStringLiteral("Beta")),
+                                    track(2, 202, QStringLiteral("Gamma"))},
+                         true);
+        sorted.sort(TrackListModel::ColTitle, Qt::AscendingOrder);
+        const QModelIndex selected = sorted.index(0, TrackListModel::ColTitle);
+        QPersistentModelIndex persistent(selected);
+        check(sorted.data(persistent, TrackListModel::TrackIdRole).toInt() == 1,
+              "selection starts on Beta");
+        QJsonObject alpha = track(3, 203, QStringLiteral("Alpha"));
+        sorted.appendTracks(QJsonArray{alpha}, true);
+        check(sorted.data(persistent, TrackListModel::TrackIdRole).toInt() == 1,
+              "sorted append keeps the selection on the same track");
+        check(persistent.row() == 1,
+              "selection row follows the moved track");
+    }
 
     // Paged favorite lists append rows with continuing sequential numbering.
     {

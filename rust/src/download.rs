@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
 };
 use std::time::Duration;
 
@@ -14,6 +14,10 @@ use metaflac::block::PictureType as FlacPictureType;
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
+use symphonia::core::{
+    codecs::DecoderOptions, formats::FormatOptions, io::MediaSourceStream,
+    meta::MetadataOptions, probe::Hint,
+};
 
 use crate::api::{AlbumDto, Format, GenreDto, TrackDto, TrackFileUrlDto};
 
@@ -28,6 +32,7 @@ fn http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .expect("failed to build reqwest client")
@@ -38,20 +43,97 @@ fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
-/// Unique sibling path so two transfers writing the same destination cannot
-/// truncate each other's partial file.
+/// Unique, short sibling path so staging never exceeds filesystem filename
+/// limits and concurrent transfers cannot truncate each other's partial file.
 fn temp_download_path(output: &Path) -> PathBuf {
-    let file_name = output
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("download");
     let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    output.with_file_name(format!(
-        ".{}.{}.{}.part",
-        file_name,
-        std::process::id(),
-        sequence
-    ))
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".qobuz-{}-{}.part", std::process::id(), sequence))
+}
+
+pub fn staged_download_path(output: &Path) -> PathBuf {
+    temp_download_path(output)
+}
+
+static PUBLISH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Publish a fully downloaded and tagged file. Existing destinations are kept
+/// aside until the replacement rename succeeds so tagging/download failures
+/// can never remove the previous good copy.
+pub fn publish_staged(staged: &Path, output: &Path) -> Result<()> {
+    let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let backup = if std::fs::symlink_metadata(output).is_ok() {
+        let backup = temp_download_path(output).with_extension("bak");
+        std::fs::rename(output, &backup)?;
+        Some(backup)
+    } else {
+        None
+    };
+    match std::fs::rename(staged, output) {
+        Ok(()) => {
+            if let Some(backup) = backup {
+                let _ = std::fs::remove_file(backup);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(backup) = backup {
+                let _ = std::fs::rename(&backup, output);
+            }
+            Err(anyhow::Error::new(err))
+        }
+    }
+}
+
+pub fn validate_audio_file(path: &Path, ext: &str) -> Result<()> {
+    let metadata = std::fs::metadata(path)?;
+    if metadata.len() == 0 {
+        anyhow::bail!("downloaded audio file is empty");
+    }
+    let file = std::fs::File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension(ext);
+    let mut format = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|err| anyhow::anyhow!("downloaded audio could not be opened: {err}"))?
+        .format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|track| track.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("downloaded audio contains no decodable track"))?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|err| anyhow::anyhow!("downloaded audio codec invalid: {err}"))?;
+    let mut saw_audio = false;
+    for _ in 0..8 {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(_) => break,
+        };
+        if packet.track_id() != track.id {
+            continue;
+        }
+        if decoder.decode(&packet).is_ok() {
+            saw_audio = true;
+            break;
+        }
+    }
+    if !saw_audio {
+        anyhow::bail!("downloaded audio contains no decoded samples");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -654,10 +736,10 @@ where
         return Err(err);
     }
 
-    if fs::try_exists(output).await.unwrap_or(false) {
-        let _ = fs::remove_file(output).await;
+    if let Err(err) = publish_staged(&tmp_path, output) {
+        let _ = fs::remove_file(&tmp_path).await;
+        return Err(err);
     }
-    fs::rename(&tmp_path, output).await?;
     Ok(())
 }
 
@@ -716,7 +798,7 @@ where
 
             let url = template.replace("$SEGMENT$", &segment.to_string());
             let mut data = download_segment(&url, cancel).await?;
-            let frames = decrypt_and_extract_frames(&mut data, key.as_ref());
+            let frames = decrypt_and_extract_frames(&mut data, key.as_ref())?;
             file.write_all(&frames).await?;
             downloaded += frames.len() as u64;
             on_progress(downloaded, None);
@@ -732,18 +814,17 @@ where
         return Err(err);
     }
 
-    if fs::try_exists(output).await.unwrap_or(false) {
-        let _ = fs::remove_file(output).await;
+    if let Err(err) = publish_staged(&tmp_path, output) {
+        let _ = fs::remove_file(&tmp_path).await;
+        return Err(err);
     }
-    fs::rename(&tmp_path, output).await?;
     Ok(())
 }
 
 pub async fn download_artwork(url: &str, folder: &Path) -> Result<Option<PathBuf>> {
     let output = folder.join("cover.jpg");
-    if fs::try_exists(&output).await.unwrap_or(false) {
-        return Ok(Some(output));
-    }
+    // Always fetch the requested album's cover. Reusing an existing cover.jpg
+    // embeds the wrong album art for flat single-track download folders.
     download_to_file(url, &output, None, |_, _| {}).await?;
     Ok(Some(output))
 }
@@ -827,7 +908,10 @@ fn find_dfla_blocks(data: &[u8]) -> Option<&[u8]> {
         let box_type = &data[pos + 4..pos + 8];
         if box_type == b"dfLa" {
             let body = &data[pos + 8..pos + size];
-            return (body.len() > 4).then_some(&body[4..]);
+            if body.len() <= 4 {
+                return None;
+            }
+            return Some(&body[4..]);
         }
 
         let inner = match box_type {
@@ -846,7 +930,7 @@ fn find_dfla_blocks(data: &[u8]) -> Option<&[u8]> {
     None
 }
 
-fn decrypt_and_extract_frames(data: &mut [u8], key: Option<&[u8; 16]>) -> Vec<u8> {
+fn decrypt_and_extract_frames(data: &mut [u8], key: Option<&[u8; 16]>) -> Result<Vec<u8>> {
     let mut frames = Vec::new();
     let mut pos = 0usize;
     while pos + 8 <= data.len() {
@@ -900,7 +984,7 @@ fn decrypt_and_extract_frames(data: &mut [u8], key: Option<&[u8; 16]>) -> Vec<u8
         }
         pos += box_size;
     }
-    frames
+    Ok(frames)
 }
 
 pub fn tag_audio_file(path: &Path, ext: &str, meta: &TagMetadata, cover_path: Option<&Path>) -> Result<()> {
@@ -957,6 +1041,8 @@ fn tag_mp3_file(path: &Path, meta: &TagMetadata, cover_path: Option<&Path>) -> R
     }
     if meta.disc_number > 0 {
         tag.set_disc(meta.disc_number as u32);
+    } else {
+        tag.remove("TPOS");
     }
     if meta.disc_total > 0 {
         tag.set_total_discs(meta.disc_total as u32);
@@ -1080,9 +1166,13 @@ fn tag_flac_file(path: &Path, meta: &TagMetadata, cover_path: Option<&Path>) -> 
     }
     if meta.disc_number > 0 {
         tag.set_vorbis("DISCNUMBER", vec![meta.disc_number.to_string()]);
+    } else {
+        tag.remove_vorbis("DISCNUMBER");
     }
     if meta.disc_total > 0 {
         tag.set_vorbis("DISCTOTAL", vec![meta.disc_total.to_string()]);
+    } else {
+        tag.remove_vorbis("DISCTOTAL");
     }
     set_vorbis_if(&mut tag, "DATE", Some(meta.date.as_str()));
     set_vorbis_if(&mut tag, "GENRE", meta.genre.as_deref());
@@ -1201,7 +1291,8 @@ fn clean_name(input: &str, restrict_characters: bool, truncate_to: usize) -> Str
         cleaned = cleaned.chars().take(truncate_to).collect();
         cleaned = cleaned.trim().to_string();
     }
-    if cleaned.is_empty() {
+    // Never allow a sanitized component to resolve to the parent directory.
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
         "Unknown".to_string()
     } else {
         cleaned
@@ -1400,6 +1491,59 @@ mod metadata_tests {
         assert!(err.to_string().contains(CANCELLED_ERROR));
         assert!(!output.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_preserves_existing_file_when_staged_publish_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "qobuz-qt-publish-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("song.flac");
+        std::fs::write(&output, b"old-good-audio").unwrap();
+        let missing = dir.join("missing.part");
+        assert!(publish_staged(&missing, &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"old-good-audio");
+
+        let staged = dir.join("ready.part");
+        std::fs::write(&staged, b"new-good-audio").unwrap();
+        publish_staged(&staged, &output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"new-good-audio");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validation_rejects_empty_and_non_audio_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "qobuz-qt-validate-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.flac");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(validate_audio_file(&empty, "flac").is_err());
+        let invalid = dir.join("invalid.flac");
+        std::fs::write(&invalid, b"not audio bytes").unwrap();
+        assert!(validate_audio_file(&invalid, "flac").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitized_dot_names_stay_inside_download_root() {
+        let settings = DownloadSettings::default();
+        let folder = playlist_folder_path(&settings, "qobuz", "..");
+        assert_eq!(folder.file_name().and_then(|n| n.to_str()), Some("Unknown"));
+        assert!(folder.starts_with(settings.base_folder("qobuz")));
+        assert_eq!(clean_name("...", false, 120), "Unknown");
     }
 
     #[test]

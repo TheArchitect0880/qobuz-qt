@@ -46,7 +46,10 @@ private:
     QLabel      *m_lastFmStatus    = nullptr;
     QNetworkAccessManager *m_nam   = nullptr;
     QString m_newLastFmSessionKey;
+    QString m_lastFmSessionFingerprint;
+    quint64 m_lastFmConnectAttempt = 0;
 
+    QString lastFmFingerprint() const;
     void applyChanges();
     void onLastFmConnect();
 };

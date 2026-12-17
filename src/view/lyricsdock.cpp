@@ -116,15 +116,19 @@ void LyricsDock::onPositionChanged(quint64 position, quint64 duration)
 
 void LyricsDock::onVisibilityChanged(bool visible)
 {
-    if (!visible) {
-        m_requestId = 0;
+    if (!visible)
         return;
-    }
     const qint64 trackId = currentTrackId();
     if (trackId <= 0) {
         m_view->showStatus(tr("Nothing playing."));
         return;
     }
+    if (m_cache.contains(trackId)) {
+        showCachedLyrics(trackId);
+        return;
+    }
+    if (m_requestId != 0 && m_requestedTrackId == trackId)
+        return;
     requestLyricsForTrack(trackId);
 }
 
@@ -158,11 +162,12 @@ void LyricsDock::onLyricsLoaded(qint64 trackId, const QString &lyrics, quint64 r
 {
     if (requestId == 0 || requestId != m_requestId)
         return;
-    if (!isVisible() || trackId != currentTrackId())
+    if (trackId != currentTrackId())
         return;
     m_requestId = 0;
     m_cache.insert(trackId, lyrics);
-    showCachedLyrics(trackId);
+    if (isVisible())
+        showCachedLyrics(trackId);
 }
 
 void LyricsDock::onLyricsFailed(qint64 trackId, const QString &error, quint64 requestId)

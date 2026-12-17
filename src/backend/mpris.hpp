@@ -93,8 +93,10 @@ public:
     }
 
     double volume() const { return m_volume; }
-    void setVolume(double v) { 
-        emit volumeChangeRequested(v); 
+    void setVolume(double v) {
+        const double clamped = qBound(0.0, v, 1.0);
+        emit volumeChangeRequested(clamped);
+        updateVolume(clamped);
     }
     void updateVolume(double v) {
         if (m_volume != v) {
@@ -127,7 +129,14 @@ public slots:
     void Stop() { emit stopRequested(); }
     void Play() { emit playRequested(); }
     void Seek(qlonglong offset) { emit seekRequested(offset); }
-    void SetPosition(const QDBusObjectPath &trackId, qlonglong position) { Q_UNUSED(trackId); emit seekToRequested(position); }
+    void SetPosition(const QDBusObjectPath &trackId, qlonglong position) {
+        if (!m_metadata.contains(QStringLiteral("mpris:trackid")))
+            return;
+        const QDBusObjectPath current = m_metadata.value(QStringLiteral("mpris:trackid")).value<QDBusObjectPath>();
+        if (current.path() != trackId.path())
+            return;
+        emit seekToRequested(position);
+    }
     void OpenUri(const QString &uri) { Q_UNUSED(uri); }
 
 signals:

@@ -202,6 +202,8 @@ GenreBrowserView::GenreBrowserView(QobuzBackend *backend, PlayQueue *queue, QWid
             this, &GenreBrowserView::onAlbumContextMenu);
     connect(m_playlistList, &QTreeWidget::itemDoubleClicked,
             this, &GenreBrowserView::onPlaylistActivated);
+        connect(m_playlistList, &QTreeWidget::itemActivated,
+            this, &GenreBrowserView::onPlaylistActivated);
     connect(m_playlistList, &QTreeWidget::customContextMenuRequested,
             this, &GenreBrowserView::onPlaylistContextMenu);
     connect(m_albumList->verticalScrollBar(), &QScrollBar::valueChanged,

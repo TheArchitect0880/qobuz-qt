@@ -46,6 +46,10 @@ public:
     bool rememberLogin() const       { return m_settings.value("auth/remember", true).toBool(); }
     void setRememberLogin(bool r)    { m_settings.setValue("auth/remember", r); }
 
+    // Survives keyring-delete failures so sign-out is not undone on restart.
+    bool sessionRestoreBlocked() const { return m_settings.value("auth/restore_blocked", false).toBool(); }
+    void setSessionRestoreBlocked(bool b) { m_settings.setValue("auth/restore_blocked", b); }
+
     // --- Playback extras ---
     bool replayGainEnabled() const     { return m_settings.value("playback/replaygain", false).toBool(); }
     void setReplayGainEnabled(bool v)  { m_settings.setValue("playback/replaygain", v); }

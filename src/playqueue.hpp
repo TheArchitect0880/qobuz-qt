@@ -63,6 +63,7 @@ public:
 
     /// Insert at the front of the upcoming queue. Returns the new entry uid.
     quint64 playNext(const QJsonObject &track);
+    quint64 playNextBatch(const QJsonArray &tracks);
 
     // ---- Navigation ----
 

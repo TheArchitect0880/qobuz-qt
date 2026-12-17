@@ -24,6 +24,7 @@ public:
     void stop();
     void reloadPlaybackOptions();
     void restorePosition(quint64 entryUid, quint64 positionMs);
+    quint64 pendingRestoreSeekMs() const { return m_pendingRestoreSeekMs; }
 
 signals:
     void errorOccurred(const QString &message);
@@ -78,6 +79,7 @@ private:
     quint64 m_duration = 0;
     quint64 m_restoreEntryUid = 0;
     quint64 m_restorePositionMs = 0;
+    quint64 m_pendingRestoreSeekMs = 0;
     QVector<RecentTrackSeed> m_recentTracks;
 
     void beginPlay(quint64 entryUid);

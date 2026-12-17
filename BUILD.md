@@ -62,8 +62,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
 ```
 
-The first build will take longer as it compiles the Rust backend via
-[Corrosion](https://github.com/corrosion-rs/corrosion).
+The first build will take longer as it compiles the Rust backend via Cargo.
 
 ## Run
 
@@ -86,7 +85,7 @@ Open **File → Settings** to choose the preferred streaming quality:
 
 ```
 qobuz-qt/
-├── CMakeLists.txt          Root build file (uses Corrosion for Rust)
+├── CMakeLists.txt          Root build file (builds Rust via Cargo)
 ├── Cargo.toml              Cargo workspace
 ├── rust/                   Rust backend (static library)
 │   ├── Cargo.toml

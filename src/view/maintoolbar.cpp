@@ -282,11 +282,11 @@ void MainToolBar::holdSeekTarget(quint64 targetMs)
         return;
     m_seekPending = true;
     m_restoreSeekHold = true;
-    m_pendingSeekTarget = targetMs;
+    m_pendingSeekTarget = targetMs / 1000;
     m_pendingSeekStartedMs = QDateTime::currentMSecsSinceEpoch();
     const quint64 duration = m_backend->duration();
     if (duration > 0)
-        updateProgress(targetMs, duration);
+        updateProgress(m_pendingSeekTarget, duration);
 }
 
 void MainToolBar::setCurrentTrack(const QJsonObject &track)
@@ -457,6 +457,10 @@ void MainToolBar::onQueueChanged()
 {
     m_previous->setEnabled(m_queue->canGoPrev());
     m_next->setEnabled(m_queue->canGoNext());
+    if (m_shuffle) {
+        const QSignalBlocker blocker(m_shuffle);
+        m_shuffle->setChecked(m_queue->shuffleEnabled());
+    }
 }
 
 void MainToolBar::onShuffleToggled(bool checked)

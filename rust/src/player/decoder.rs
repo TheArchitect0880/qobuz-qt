@@ -38,6 +38,7 @@ pub struct PrefetchData {
 pub struct SharedBuf {
     queue: Mutex<VecDeque<u8>>,
     done: AtomicBool,
+    error: Mutex<Option<String>>,
     condvar_read: Condvar,
     condvar_write: Condvar,
 }
@@ -47,6 +48,7 @@ impl SharedBuf {
         Self {
             queue: Mutex::new(VecDeque::with_capacity(1024 * 1024)),
             done: AtomicBool::new(false),
+            error: Mutex::new(None),
             condvar_read: Condvar::new(),
             condvar_write: Condvar::new(),
         }
@@ -73,6 +75,17 @@ impl SharedBuf {
             offset += take;
             self.condvar_read.notify_all();
         }
+    }
+
+    fn set_error(&self, message: String) {
+        let mut error = self.error.lock().unwrap();
+        if error.is_none() {
+            *error = Some(message);
+        }
+    }
+
+    fn error(&self) -> Option<String> {
+        self.error.lock().unwrap().clone()
     }
 
     fn wait_init(&self, cancel: &Arc<AtomicBool>) {
@@ -119,6 +132,9 @@ impl Read for SegmentStreamSource {
             }
 
             if self.buf.done.load(Ordering::Acquire) {
+                if let Some(error) = self.buf.error() {
+                    return Err(io::Error::new(io::ErrorKind::Other, error));
+                }
                 return Ok(0); // EOF
             }
 
@@ -250,7 +266,7 @@ fn read_u24_be(data: &[u8], offset: usize) -> u32 {
     ((data[offset] as u32) << 16) | ((data[offset + 1] as u32) << 8) | (data[offset + 2] as u32)
 }
 
-fn decrypt_and_extract_frames(data: &mut [u8], key: Option<&[u8; 16]>) -> Vec<u8> {
+fn decrypt_and_extract_frames(data: &mut [u8], key: Option<&[u8; 16]>) -> Result<Vec<u8>> {
     let mut frames = Vec::new();
     let mut pos = 0usize;
     while pos + 8 <= data.len() {
@@ -284,23 +300,25 @@ fn decrypt_and_extract_frames(data: &mut [u8], key: Option<&[u8; 16]>) -> Vec<u8
                 let enc = u16::from_be_bytes([data[e + 6], data[e + 7]]) != 0;
 
                 let end = offset + size;
-                if end <= data.len() {
-                    if enc {
-                        if let Some(k) = key {
-                            let mut iv = [0u8; 16];
-                            iv[..8].copy_from_slice(&data[e + 8..e + 16]);
-                            Ctr128BE::<Aes128>::new(k.into(), (&iv).into())
-                                .apply_keystream(&mut data[offset..end]);
-                        }
-                    }
-                    frames.extend_from_slice(&data[offset..end]);
+                if end > data.len() {
+                    anyhow::bail!("truncated encrypted audio sample");
                 }
+                if enc {
+                    let Some(k) = key else {
+                        anyhow::bail!("missing decryption key for encrypted audio");
+                    };
+                    let mut iv = [0u8; 16];
+                    iv[..8].copy_from_slice(&data[e + 8..e + 16]);
+                    Ctr128BE::<Aes128>::new(k.into(), (&iv).into())
+                        .apply_keystream(&mut data[offset..end]);
+                }
+                frames.extend_from_slice(&data[offset..end]);
                 offset += size;
             }
         }
         pos += box_size;
     }
-    frames
+    Ok(frames)
 }
 
 fn parse_key(encryption_key: Option<&str>) -> Option<[u8; 16]> {
@@ -375,15 +393,24 @@ pub fn start_prefetch(
             let mut data = match fetch_segment(&url, &cancel_clone) {
                 Some(d) => d,
                 None => {
-                    eprintln!(
-                        "[seg] segment {} fetch failed permanently, aborting stream",
-                        seg
-                    );
+                    if !cancel_clone.load(Ordering::Acquire) {
+                        let message = format!("segment {} download failed", seg);
+                        eprintln!("[seg] {message}, aborting stream");
+                        buf_clone.set_error(message);
+                    }
                     break;
                 }
             };
 
-            let frames = decrypt_and_extract_frames(&mut data, key.as_ref());
+            let frames = match decrypt_and_extract_frames(&mut data, key.as_ref()) {
+                Ok(frames) => frames,
+                Err(err) => {
+                    if !cancel_clone.load(Ordering::Acquire) {
+                        buf_clone.set_error(format!("segment {} decode failed: {err}", seg));
+                    }
+                    break;
+                }
+            };
             buf_clone.append(&frames, &cancel_clone);
         }
 
@@ -560,11 +587,13 @@ fn play_segmented(
 
         if let Some(ao) = audio_output.as_ref() {
             if ao.sample_rate != sample_rate || ao.channels != channels {
+                let stop = AtomicBool::new(false);
+                ao.flush(&stop);
                 *audio_output = None;
             }
         }
         if audio_output.is_none() {
-            match AudioOutput::try_open(sample_rate, channels) {
+            match AudioOutput::try_open(sample_rate, channels, paused.clone()) {
                 Ok(ao) => *audio_output = Some(ao),
                 Err(e) => {
                     eprintln!("[seg] audio open failed: {e}");
@@ -597,15 +626,16 @@ fn play_segmented(
                 loop {
                     match cmd_rx.try_recv() {
                         Ok(PlayerCommand::Pause) => {
-                            paused.store(true, Ordering::SeqCst);
-                            *status.state.lock().unwrap() = super::PlayerState::Paused;
+                            if !paused.swap(true, Ordering::SeqCst) {
+                                *status.state.lock().unwrap() = super::PlayerState::Paused;
+                                sink.emit_state("paused");
+                            }
                         }
                         Ok(PlayerCommand::Resume) => {
-                            paused.store(false, Ordering::SeqCst);
-                            *status.state.lock().unwrap() = super::PlayerState::Playing;
-                        }
-                        Ok(PlayerCommand::SetVolume(v)) => {
-                            status.volume.store(v, Ordering::Relaxed);
+                            if paused.swap(false, Ordering::SeqCst) {
+                                *status.state.lock().unwrap() = super::PlayerState::Playing;
+                                sink.emit_state("playing");
+                            }
                         }
                         Ok(PlayerCommand::Stop) => {
                             paused.store(false, Ordering::SeqCst);
@@ -648,9 +678,11 @@ fn play_segmented(
                     break 'decode;
                 }
 
-                // 2. Process Seeks
-                if status.seek_requested.load(Ordering::SeqCst) {
-                    status.seek_requested.store(false, Ordering::SeqCst);
+                // 2. Process Seeks (only if issued for this playback request)
+                if status.seek_requested.swap(false, Ordering::SeqCst) {
+                    if status.seek_request_id.load(Ordering::Acquire) != info.request_id {
+                        continue;
+                    }
                     let target_ms = status.seek_target_ms.load(Ordering::Relaxed);
                     let target_secs = target_ms as f64 / 1000.0;
                     status.position_ms.store(target_ms, Ordering::Relaxed);
@@ -1017,17 +1049,20 @@ fn play_plain(
 
     if let Some(ao) = audio_output.as_ref() {
         if ao.sample_rate != sample_rate || ao.channels != channels {
+            let stop = AtomicBool::new(false);
+            ao.flush(&stop);
             *audio_output = None;
         }
     }
     if audio_output.is_none() {
-        *audio_output = Some(AudioOutput::try_open(sample_rate, channels)?);
+        *audio_output = Some(AudioOutput::try_open(sample_rate, channels, paused.clone())?);
     }
     let ao = audio_output.as_mut().unwrap();
     sink.emit_started(&info);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let mut stopped = false;
+    let mut hard_error: Option<String> = None;
     let mut interrupted: Option<TrackInfo> = None;
     let mut prefetched_next: Option<TrackInfo> = None;
     let mut pending_seek_target_ms: Option<u64> = None;
@@ -1037,12 +1072,16 @@ fn play_plain(
             loop {
                 match cmd_rx.try_recv() {
                     Ok(PlayerCommand::Pause) => {
-                        paused.store(true, Ordering::SeqCst);
-                        *status.state.lock().unwrap() = super::PlayerState::Paused;
+                        if !paused.swap(true, Ordering::SeqCst) {
+                            *status.state.lock().unwrap() = super::PlayerState::Paused;
+                            sink.emit_state("paused");
+                        }
                     }
                     Ok(PlayerCommand::Resume) => {
-                        paused.store(false, Ordering::SeqCst);
-                        *status.state.lock().unwrap() = super::PlayerState::Playing;
+                        if paused.swap(false, Ordering::SeqCst) {
+                            *status.state.lock().unwrap() = super::PlayerState::Playing;
+                            sink.emit_state("playing");
+                        }
                     }
                     Ok(PlayerCommand::Stop) => {
                         paused.store(false, Ordering::SeqCst);
@@ -1073,9 +1112,6 @@ fn play_plain(
                             cancel_track_prefetch(&mut old);
                         }
                     }
-                    Ok(PlayerCommand::SetVolume(v)) => {
-                        status.volume.store(v, Ordering::Relaxed);
-                    }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(_) => {
                         stopped = true;
@@ -1089,8 +1125,10 @@ fn play_plain(
                 break 'decode;
             }
 
-            if status.seek_requested.load(Ordering::SeqCst) {
-                status.seek_requested.store(false, Ordering::SeqCst);
+            if status.seek_requested.swap(false, Ordering::SeqCst) {
+                if status.seek_request_id.load(Ordering::Acquire) != info.request_id {
+                    continue;
+                }
                 let target_ms = status.seek_target_ms.load(Ordering::Relaxed);
                 let target_secs = target_ms as f64 / 1000.0;
 
@@ -1123,7 +1161,18 @@ fn play_plain(
 
         let packet = match format.next_packet() {
             Ok(p) => p,
-            Err(_) => break 'decode, // EOF
+            Err(SymphoniaError::IoError(e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof => break 'decode,
+            Err(SymphoniaError::IoError(e))
+                if e.kind() == std::io::ErrorKind::Interrupted => break 'decode,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue 'decode;
+            }
+            Err(e) => {
+                hard_error = Some(format!("stream read failed: {e}"));
+                break 'decode;
+            }
         };
 
         if packet.track_id() != track_id {
@@ -1146,10 +1195,17 @@ fn play_plain(
             }
         }
 
-        if let Ok(decoded) = decoder.decode(&packet) {
-            let volume = status.volume.load(Ordering::Relaxed) as f32 / 100.0;
-            let rg = *status.replaygain_gain.lock().unwrap();
-            let _ = ao.write(decoded, (volume * rg).min(1.0), &stop_flag);
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let volume = status.volume.load(Ordering::Relaxed) as f32 / 100.0;
+                let rg = *status.replaygain_gain.lock().unwrap();
+                ao.write(decoded, (volume * rg).min(1.0), &stop_flag)?;
+            }
+            Err(SymphoniaError::IoError(e)) => {
+                hard_error = Some(format!("decode failed: {e}"));
+                break 'decode;
+            }
+            Err(_) => continue,
         }
     }
 
@@ -1161,6 +1217,10 @@ fn play_plain(
     if let Some(next) = interrupted {
         cancel_optional_prefetch(&mut prefetched_next);
         return Ok(PlaybackEnd::Interrupted(next));
+    }
+    if let Some(error) = hard_error {
+        cancel_optional_prefetch(&mut prefetched_next);
+        return Err(anyhow::anyhow!(error));
     }
     if let Some(mut next) = prefetched_next.take() {
         if next.prefetch_generation == status.prefetch_generation.load(Ordering::Acquire) {

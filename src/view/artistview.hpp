@@ -17,6 +17,7 @@
 class QAction;
 class QButtonGroup;
 class QHideEvent;
+class QShowEvent;
 class QListWidget;
 class QMenu;
 class QScrollArea;
@@ -76,6 +77,7 @@ signals:
 
 protected:
     void hideEvent(QHideEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private:
     QobuzBackend *m_backend = nullptr;
@@ -128,7 +130,9 @@ private:
     // Covers
     QSet<QString> m_pendingCovers;
     QSet<QString> m_failedCovers;
+    QHash<QString, QVector<QListWidgetItem *>> m_coverItems;
     QTimer *m_coverResizeTimer = nullptr;
+    QTimer *m_coverViewportTimer = nullptr;
 
     // Deep shuffle correlation
     quint64 m_deepShuffleRequestId = 0;
@@ -154,6 +158,8 @@ private:
     void showBioDialog();
 
     void queueCoverFetch(const QString &url);
+    void scheduleVisibleCovers();
+    void refreshVisibleCovers();
     void applyCoverToGrid(const QString &url, const QPixmap &pixmap);
     void refreshCoverPixmaps();
     void activateAlbumItem(QListWidgetItem *item);

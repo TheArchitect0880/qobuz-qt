@@ -273,17 +273,29 @@ quint64 PlayQueue::addToQueue(const QJsonObject &track)
 
 quint64 PlayQueue::playNext(const QJsonObject &track)
 {
-    if (!track["streamable"].toBool(true))
+    return playNextBatch(QJsonArray{track});
+}
+
+quint64 PlayQueue::playNextBatch(const QJsonArray &tracks)
+{
+    QVector<QueueEntry> entries;
+    entries.reserve(tracks.size());
+    for (const QJsonValue &value : tracks) {
+        const QJsonObject track = value.toObject();
+        if (track["streamable"].toBool(true))
+            entries.append(makeEntry(track, true, /*explicitAddition=*/true));
+    }
+    if (entries.isEmpty())
         return 0;
     int at = upcomingStart();
     // A new context's selected start entry is already pending playback; a
-    // play-next insertion belongs immediately after it, not before it.
+    // play-next batch belongs immediately after it, not before it.
     if (m_index < 0 && m_startIndex < m_queue.size())
         at = m_startIndex + 1;
-    QueueEntry entry = makeEntry(track, true, /*explicitAddition=*/true);
-    m_queue.insert(at, entry);
+    for (int i = 0; i < entries.size(); ++i)
+        m_queue.insert(at + i, entries.at(i));
     emit queueChanged();
-    return entry.uid;
+    return entries.first().uid;
 }
 
 bool PlayQueue::hasCurrent() const

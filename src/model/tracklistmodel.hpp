@@ -107,6 +107,7 @@ private:
 
     // Sort m_tracks in-place without emitting any signals.
     void sortData(int column, Qt::SortOrder order);
+    void sortDataKeepingSelection(int column, Qt::SortOrder order);
 
     // Parse a single JSON track object into a TrackItem.
     static TrackItem parseTrackItem(const QJsonObject &t, bool usePosition, bool useSequential, int &seq);

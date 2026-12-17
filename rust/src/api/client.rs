@@ -3,7 +3,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cbc::cipher::{block_padding::NoPadding, BlockDecryptMut, KeyIvInit};
 use hkdf::Hkdf;
 use reqwest::header::{HeaderValue, AUTHORIZATION};
-use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use reqwest::{redirect::Policy, Client, RequestBuilder, Response, StatusCode};
 use serde_json::Value;
 use sha2::Sha256;
 use std::sync::Arc;
@@ -79,6 +79,8 @@ impl AuthState {
 
 pub struct QobuzClient {
     http: Client,
+    auth_http: Client,
+    public_http: Client,
     auth: tokio::sync::Mutex<AuthState>,
     auth_notifier: Option<AuthNotifier>,
     base_url: String,
@@ -199,23 +201,40 @@ impl QobuzClient {
         let app_id = app_id.unwrap_or(DEFAULT_APP_ID).to_string();
         let app_secret = app_secret.unwrap_or(DEFAULT_APP_SECRET).to_string();
 
+        let mut default_headers = reqwest::header::HeaderMap::new();
+        default_headers.insert("X-App-Id", app_id.parse()?);
+        default_headers.insert("X-App-Version", APP_VERSION.parse()?);
+        default_headers.insert("X-Device-Platform", "android".parse()?);
+        default_headers.insert("X-Device-Model", "Nexus 6P".parse()?);
+        default_headers.insert("X-Device-Os-Version", "9".parse()?);
         let http = Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
-            .default_headers({
-                let mut h = reqwest::header::HeaderMap::new();
-                h.insert("X-App-Id", app_id.parse()?);
-                h.insert("X-App-Version", APP_VERSION.parse()?);
-                h.insert("X-Device-Platform", "android".parse()?);
-                h.insert("X-Device-Model", "Nexus 6P".parse()?);
-                h.insert("X-Device-Os-Version", "9".parse()?);
-                h
-            })
+            .default_headers(default_headers.clone())
+            .build()?;
+        // Credential-bearing requests must never be replayed to a redirect target.
+        let auth_http = Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .redirect(Policy::none())
+            .referer(false)
+            .default_headers(default_headers.clone())
+            .build()?;
+        let public_http = Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .https_only(true)
+            .redirect(Policy::limited(3))
+            .referer(false)
             .build()?;
 
         Ok(Self {
             http,
+            auth_http,
+            public_http,
             auth: tokio::sync::Mutex::new(AuthState::default()),
             auth_notifier: None,
             base_url: BASE_URL.to_string(),
@@ -456,6 +475,11 @@ impl QobuzClient {
         }
 
         if state.refresh_token.is_some() {
+            if let Some((when, message)) = &state.last_refresh_failure {
+                if when.elapsed() < self.refresh_cooldown {
+                    return Err(AuthRefreshError(message.clone()).into());
+                }
+            }
             self.refresh_locked(&mut state).await?;
             return Ok(state.access_token.clone());
         }
@@ -511,20 +535,21 @@ impl QobuzClient {
     }
 
     fn refresh_failure_is_terminal(status: StatusCode, body: Option<&Value>) -> bool {
-        if matches!(
+        if !matches!(
             status,
             StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ) {
-            let code = body
-                .and_then(|body| body.get("error"))
-                .and_then(Value::as_str);
-            !matches!(
-                code,
-                Some("invalid_request") | Some("server_error") | Some("temporarily_unavailable")
-            )
-        } else {
-            false
+            return false;
         }
+        // Only a confirmed OAuth invalidation may wipe stored credentials.
+        // Generic gateway/WAF 401/403 or non-JSON failures must stay retryable.
+        matches!(
+            body.and_then(|body| body.get("error")).and_then(Value::as_str),
+            Some("invalid_grant")
+                | Some("invalid_client")
+                | Some("unauthorized_client")
+                | Some("access_denied")
+        )
     }
 
     async fn refresh_locked(&self, state: &mut AuthState) -> Result<()> {
@@ -534,7 +559,7 @@ impl QobuzClient {
         };
 
         let response = self
-            .http
+            .auth_http
             .post(self.url("oauth2/token"))
             .query(&[("app_id", self.app_id.as_str())])
             .form(&[
@@ -626,14 +651,14 @@ impl QobuzClient {
         let sig = self.request_sig("oauth2login", &mut sign_params, ts);
 
         let resp = self
-            .http
+            .auth_http
             .get(self.url("oauth2/login"))
             .query(&[
-                ("app_id", self.app_id.as_str()),
-                ("username", email),
-                ("password", password),
-                ("request_ts", ts.to_string().as_str()),
-                ("request_sig", sig.as_str()),
+                ("app_id", self.app_id.clone()),
+                ("username", email.to_string()),
+                ("password", password.to_string()),
+                ("request_ts", ts.to_string()),
+                ("request_sig", sig),
             ])
             .send()
             .await
@@ -770,10 +795,14 @@ impl QobuzClient {
             ])
             .send()
             .await?;
-        if !resp.status().is_success() {
-            return Ok(None);
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("lyrics lookup failed (HTTP {status})");
         }
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|_| anyhow::anyhow!("lyrics lookup returned invalid JSON"))?;
         let doc_url = body
             .get("lyrics_url")
             .and_then(Value::as_str)
@@ -782,17 +811,24 @@ impl QobuzClient {
         if doc_url.is_empty() {
             return Ok(None);
         }
+        if !doc_url.starts_with("https://") {
+            bail!("lyrics document URL is not HTTPS");
+        }
 
         let doc_resp = self
-            .http
+            .public_http
             .get(doc_url)
-            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
             .send()
-            .await?;
-        if !doc_resp.status().is_success() {
-            return Ok(None);
+            .await
+            .map_err(sanitize_reqwest_error)?;
+        let status = doc_resp.status();
+        if !status.is_success() {
+            bail!("lyrics document request failed (HTTP {status})");
         }
-        let doc: Value = doc_resp.json().await.unwrap_or(Value::Null);
+        let doc: Value = doc_resp
+            .json()
+            .await
+            .map_err(|_| anyhow::anyhow!("lyrics document returned invalid JSON"))?;
         Ok(parse_qobuz_lyrics(&doc))
     }
 
@@ -1130,40 +1166,16 @@ impl QobuzClient {
             self.search_albums(query, offset, limit),
             self.search_artists(query, offset, limit),
         );
-
-        let mut first_error: Option<anyhow::Error> = None;
-        let tracks = match tracks_res {
-            Ok(value) => Some(value),
-            Err(err) => {
-                first_error = Some(err);
-                None
-            }
-        };
-        let albums = match albums_res {
-            Ok(value) => Some(value),
-            Err(err) => {
-                first_error.get_or_insert(err);
-                None
-            }
-        };
-        let artists = match artists_res {
-            Ok(value) => Some(value),
-            Err(err) => {
-                first_error.get_or_insert(err);
-                None
-            }
-        };
-        if tracks.is_none() && albums.is_none() && artists.is_none() {
-            if let Some(err) = first_error {
-                return Err(err);
-            }
-        }
-
+        // A partial page would advance Qt's shared offset for a failed
+        // category and silently lose those results. Retry the whole page.
+        let tracks = tracks_res?;
+        let albums = albums_res?;
+        let artists = artists_res?;
         Ok(SearchCatalogDto {
             query: Some(query.to_string()),
-            tracks,
-            albums,
-            artists,
+            tracks: Some(tracks),
+            albums: Some(albums),
+            artists: Some(artists),
             playlists: None,
         })
     }
@@ -1609,6 +1621,14 @@ impl QobuzClient {
     }
 }
 
+fn format_lrc_timestamp(ms: i64) -> String {
+    let ms = ms.max(0);
+    let minutes = ms / 60_000;
+    let seconds = (ms % 60_000) / 1_000;
+    let centis = (ms % 1_000) / 10;
+    format!("[{minutes:02}:{seconds:02}.{centis:02}]")
+}
+
 fn parse_qobuz_lyrics(doc: &Value) -> Option<String> {
     let lines = doc
         .get("original")
@@ -1641,11 +1661,7 @@ fn parse_qobuz_lyrics(doc: &Value) -> Option<String> {
         if text.is_empty() {
             if timed {
                 let ms = start.unwrap_or(0);
-                lrc_parts.push(format!(
-                    "[{:02}:{:05.2}]",
-                    ms / 60000,
-                    (ms % 60000) as f64 / 1000.0
-                ));
+                lrc_parts.push(format_lrc_timestamp(ms));
             } else if plain_parts
                 .last()
                 .is_some_and(|last| !last.is_empty())
@@ -1657,12 +1673,7 @@ fn parse_qobuz_lyrics(doc: &Value) -> Option<String> {
         plain_parts.push(text.to_string());
         if timed {
             let ms = start.unwrap_or(0);
-            lrc_parts.push(format!(
-                "[{:02}:{:05.2}]{}",
-                ms / 60000,
-                (ms % 60000) as f64 / 1000.0,
-                text
-            ));
+            lrc_parts.push(format!("{}{}", format_lrc_timestamp(ms), text));
         }
     }
     while plain_parts.last().is_some_and(|last| last.is_empty()) {
@@ -1764,6 +1775,28 @@ fn parse_favorite_artists_page(
         total: Some(total),
         offset: Some(offset as i32),
         limit: Some(limit as i32),
+    }
+}
+
+#[cfg(test)]
+mod auth_classifier_tests {
+    use super::*;
+
+    #[test]
+    fn only_confirmed_oauth_errors_are_terminal_refresh_failures() {
+        assert!(!QobuzClient::refresh_failure_is_terminal(StatusCode::UNAUTHORIZED, None));
+        assert!(!QobuzClient::refresh_failure_is_terminal(
+            StatusCode::FORBIDDEN,
+            Some(&serde_json::json!({"message": "gateway denied"})),
+        ));
+        assert!(!QobuzClient::refresh_failure_is_terminal(
+            StatusCode::BAD_REQUEST,
+            Some(&serde_json::json!({"error": "temporarily_unavailable"})),
+        ));
+        assert!(QobuzClient::refresh_failure_is_terminal(
+            StatusCode::BAD_REQUEST,
+            Some(&serde_json::json!({"error": "invalid_grant"})),
+        ));
     }
 }
 
@@ -2383,6 +2416,19 @@ mod lyrics_tests {
             parse_qobuz_lyrics(&doc).as_deref(),
             Some("Verse one\n\nVerse two")
         );
+    }
+
+    #[test]
+    fn timestamp_rounding_never_emits_sixty_seconds() {
+        let doc = serde_json::json!({
+            "original": {
+                "type": "lsync",
+                "lines": [
+                    { "line": "Boundary", "start": 59996, "end": 61000 }
+                ]
+            }
+        });
+        assert_eq!(parse_qobuz_lyrics(&doc).as_deref(), Some("[00:59.99]Boundary"));
     }
 
     #[test]

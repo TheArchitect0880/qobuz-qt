@@ -134,6 +134,7 @@ void PlaybackController::beginPlay(quint64 entryUid)
     invalidateAutoplay();
     m_waitingForGapless = false;
     m_prefetchFailedEntryUid = 0;
+    m_pendingRestoreSeekMs = 0;
     emit playbackRequested();
 
     const quint64 requestId = m_nextRequestId++;
@@ -306,6 +307,7 @@ void PlaybackController::onPlaybackStarted(quint64 requestId, qint64 trackId)
         const quint64 target = m_restorePositionMs;
         m_restoreEntryUid = 0;
         m_restorePositionMs = 0;
+        m_pendingRestoreSeekMs = target;
         m_position = target / 1000;
         m_backend->seekMs(target);
         emit restoreSeekRequested(target);
@@ -315,6 +317,7 @@ void PlaybackController::onPlaybackStarted(quint64 requestId, qint64 trackId)
 void PlaybackController::onPlaybackFinished(quint64 requestId, qint64 /*trackId*/,
                                             const QString &reason, const QString &error)
 {
+    m_pendingRestoreSeekMs = 0;
     if (m_pending.active && requestId == m_pending.requestId) {
         m_pending = {};
         if (reason == QStringLiteral("error")) {
@@ -437,6 +440,9 @@ void PlaybackController::onPositionChanged(quint64 position, quint64 duration)
 {
     m_position = position;
     m_duration = duration;
+    if (m_pendingRestoreSeekMs > 0
+        && position + 2 >= m_pendingRestoreSeekMs / 1000)
+        m_pendingRestoreSeekMs = 0;
     ensurePrefetch();
 }
 

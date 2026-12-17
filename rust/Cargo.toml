@@ -21,7 +21,7 @@ keyring = { version = "3", default-features = false, features = ["apple-native",
 
 # Audio decoding + output
 symphonia = { version = "0.5", features = ["all"] }
-cpal = { version = "0.15", features = ["jack"] }
+cpal = { version = "0.15" }
 rb = "0.3"
 
 # Misc

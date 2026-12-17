@@ -38,11 +38,7 @@ public:
 
             const QJsonArray tracks = album["tracks"].toObject()["items"].toArray();
             if (m_pendingAction == PlayNext) {
-                for (int i = tracks.size() - 1; i >= 0; --i) {
-                    const QJsonObject t = tracks[i].toObject();
-                    if (t["streamable"].toBool(true))
-                        m_queue->playNext(t);
-                }
+                m_queue->playNextBatch(tracks);
             } else {
                 for (const auto &v : tracks) {
                     const QJsonObject t = v.toObject();

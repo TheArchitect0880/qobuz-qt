@@ -8,6 +8,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::time::{Duration, Instant};
 use symphonia::core::audio::AudioBufferRef;
 
 const RING_BUFFER_SIZE: usize = 32 * 1024;
@@ -21,7 +22,7 @@ pub struct AudioOutput {
 }
 
 impl AudioOutput {
-    pub fn try_open(sample_rate: u32, channels: usize) -> Result<Self> {
+    pub fn try_open(sample_rate: u32, channels: usize, paused: Arc<AtomicBool>) -> Result<Self> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -39,6 +40,10 @@ impl AudioOutput {
         let stream = device.build_output_stream(
             &config,
             move |data: &mut [f32], _| {
+                if paused.load(Ordering::SeqCst) {
+                    data.fill(0.0);
+                    return;
+                }
                 let n = consumer.read(data).unwrap_or(0);
                 for s in &mut data[n..] {
                     *s = 0.0;
@@ -82,21 +87,23 @@ impl AudioOutput {
             if stop.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            match self.ring_buf_producer.write_blocking(remaining) {
-                Some(n) => remaining = &remaining[n..],
-                None => break,
+            match self.ring_buf_producer.write(remaining) {
+                Ok(n) if n > 0 => remaining = &remaining[n..],
+                _ => std::thread::sleep(Duration::from_millis(2)),
             }
         }
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub fn flush(&self) {
-        // Wait until the ring buffer is fully emptied by cpal
-        while !self._ring.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+    /// Wait for queued samples to reach the device on a natural end of track.
+    /// Bounded and interruptible so Stop/shutdown cannot hang on a bad device.
+    pub fn flush(&self, stop: &AtomicBool) {
+        let deadline = Instant::now() + Duration::from_millis(750);
+        while !self._ring.is_empty() && !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
         }
-        // Give the physical DAC an extra 100ms to output the last samples
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        if !stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(30));
+        }
     }
 }

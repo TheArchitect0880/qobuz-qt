@@ -57,7 +57,21 @@ QobuzBackend::~QobuzBackend()
 
 void QobuzBackend::login(const QString &email, const QString &password)
 {
-    qobuz_backend_login(m_backend, email.toUtf8().constData(), password.toUtf8().constData());
+    const quint64 requestId = m_nextRequestId++;
+    m_activeLoginRequest = requestId;
+    qobuz_backend_login_request(
+        m_backend,
+        email.toUtf8().constData(),
+        password.toUtf8().constData(),
+        requestId);
+}
+
+void QobuzBackend::cancelLogin()
+{
+    if (m_activeLoginRequest == 0)
+        return;
+    m_activeLoginRequest = 0;
+    qobuz_backend_cancel_login(m_backend);
 }
 
 void QobuzBackend::setToken(const QString &token)
@@ -301,17 +315,20 @@ quint64 QobuzBackend::getAwardAlbums(const QString &awardId, const QString &genr
 
 void QobuzBackend::getFavTracks(quint32 offset, quint32 limit)
 {
-    qobuz_backend_get_fav_tracks(m_backend, offset, limit);
+    m_latestFavTracksRequest = m_nextRequestId++;
+    qobuz_backend_get_fav_tracks(m_backend, offset, limit, m_latestFavTracksRequest);
 }
 
 void QobuzBackend::getFavAlbums(quint32 offset, quint32 limit)
 {
-    qobuz_backend_get_fav_albums(m_backend, offset, limit);
+    m_latestFavAlbumsRequest = m_nextRequestId++;
+    qobuz_backend_get_fav_albums(m_backend, offset, limit, m_latestFavAlbumsRequest);
 }
 
 void QobuzBackend::getFavArtists(quint32 offset, quint32 limit)
 {
-    qobuz_backend_get_fav_artists(m_backend, offset, limit);
+    m_latestFavArtistsRequest = m_nextRequestId++;
+    qobuz_backend_get_fav_artists(m_backend, offset, limit, m_latestFavArtistsRequest);
 }
 
 quint64 QobuzBackend::getUserPlaylists(quint32 offset, quint32 limit)
@@ -532,15 +549,23 @@ void QobuzBackend::onEvent(int eventType, const QString &json)
 
     switch (eventType) {
     case EV_LOGIN_OK:
-        emit loginSuccess(
-            obj["token"].toString(),
-            obj["refresh_token"].toString(),
-            static_cast<qint64>(obj["expires_at"].toDouble()),
-            obj["user"].toObject());
+    case EV_LOGIN_ERR: {
+        const quint64 requestId = static_cast<quint64>(obj["_request_id"].toDouble());
+        if (requestId != 0 && requestId != m_activeLoginRequest)
+            break;
+        if (requestId != 0)
+            m_activeLoginRequest = 0;
+        if (eventType == EV_LOGIN_OK) {
+            emit loginSuccess(
+                obj["token"].toString(),
+                obj["refresh_token"].toString(),
+                static_cast<qint64>(obj["expires_at"].toDouble()),
+                obj["user"].toObject());
+        } else {
+            emit loginError(obj["error"].toString());
+        }
         break;
-    case EV_LOGIN_ERR:
-        emit loginError(obj["error"].toString());
-        break;
+    }
     case EV_AUTH_REFRESH_OK:
         emit authRefreshSuccess(
             obj["token"].toString(),
@@ -668,28 +693,57 @@ void QobuzBackend::onEvent(int eventType, const QString &json)
     }
     case EV_PLAYLIST_ERR: {
         const quint64 requestId = static_cast<quint64>(obj["_request_id"].toDouble());
-        if (requestId == 0 || requestId == m_latestNavRequest)
+        const int offset = obj["offset"].toInt(0);
+        if (requestId == 0 || requestId == m_latestNavRequest || offset == 0) {
             emit error(obj["error"].toString());
+            if (offset > 0) {
+                emit playlistPageFailed(
+                    static_cast<qint64>(obj["playlist_id"].toDouble()),
+                    offset, obj["error"].toString());
+            }
+        } else {
+            emit playlistPageFailed(
+                static_cast<qint64>(obj["playlist_id"].toDouble()),
+                offset, obj["error"].toString());
+        }
         break;
     }
     case EV_FAV_TRACKS_OK:
-        emit favTracksLoaded(obj);
-        break;
     case EV_FAV_ALBUMS_OK:
-        emit favAlbumsLoaded(obj);
+    case EV_FAV_ARTISTS_OK: {
+        const quint64 requestId = static_cast<quint64>(obj["_request_id"].toDouble());
+        const quint64 latest = eventType == EV_FAV_TRACKS_OK
+            ? m_latestFavTracksRequest
+            : eventType == EV_FAV_ALBUMS_OK ? m_latestFavAlbumsRequest
+                                            : m_latestFavArtistsRequest;
+        if (requestId != 0 && requestId != latest)
+            break;
+        if (eventType == EV_FAV_TRACKS_OK)
+            emit favTracksLoaded(obj);
+        else if (eventType == EV_FAV_ALBUMS_OK)
+            emit favAlbumsLoaded(obj);
+        else
+            emit favArtistsLoaded(obj);
         break;
-    case EV_FAV_ARTISTS_OK:
-        emit favArtistsLoaded(obj);
-        break;
+    }
     case EV_FAV_TRACKS_ERR:
-        emit favTracksFailed(obj["error"].toString(), obj["offset"].toInt());
-        break;
     case EV_FAV_ALBUMS_ERR:
-        emit favAlbumsFailed(obj["error"].toString(), obj["offset"].toInt());
+    case EV_FAV_ARTISTS_ERR: {
+        const quint64 requestId = static_cast<quint64>(obj["_request_id"].toDouble());
+        const quint64 latest = eventType == EV_FAV_TRACKS_ERR
+            ? m_latestFavTracksRequest
+            : eventType == EV_FAV_ALBUMS_ERR ? m_latestFavAlbumsRequest
+                                             : m_latestFavArtistsRequest;
+        if (requestId != 0 && requestId != latest)
+            break;
+        if (eventType == EV_FAV_TRACKS_ERR)
+            emit favTracksFailed(obj["error"].toString(), obj["offset"].toInt());
+        else if (eventType == EV_FAV_ALBUMS_ERR)
+            emit favAlbumsFailed(obj["error"].toString(), obj["offset"].toInt());
+        else
+            emit favArtistsFailed(obj["error"].toString(), obj["offset"].toInt());
         break;
-    case EV_FAV_ARTISTS_ERR:
-        emit favArtistsFailed(obj["error"].toString(), obj["offset"].toInt());
-        break;
+    }
     case EV_PLAYLISTS_OK:
         emit userPlaylistsLoaded(obj);
         break;

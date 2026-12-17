@@ -42,8 +42,9 @@ void openContainingFolder(const QString &path)
     if (path.isEmpty())
         return;
     QFileInfo info(path);
-    const QString folder = info.exists() ? info.absolutePath()
-                                         : QFileInfo(path).absolutePath();
+    const QString folder = info.exists() && info.isDir()
+        ? info.absoluteFilePath()
+        : info.absolutePath();
     if (!folder.isEmpty())
         QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
 }

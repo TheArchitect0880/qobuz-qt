@@ -16,6 +16,7 @@ namespace
 {
 int failures = 0;
 int filterEvents = 0;
+int playlistPageRequests = 0;
 
 void check(bool condition, const char *message)
 {
@@ -110,6 +111,7 @@ quint64 QobuzBackend::getAlbum(const QString &, bool)
 
 void QobuzBackend::getPlaylist(qint64, quint32, quint32)
 {
+    ++playlistPageRequests;
 }
 
 void QobuzBackend::getPlaylistAll(qint64)
@@ -139,6 +141,15 @@ int main(int argc, char **argv)
               && !view.isRowHidden(3, QModelIndex()),
           "unfiltered playlist rows are visible");
 
+    const int requestsBeforeEmpty = playlistPageRequests;
+    view.loadPlaylist(playlist(QJsonArray(), 0, 0));
+    settle();
+    check(view.totalTrackCount() == 0
+              && playlistPageRequests == requestsBeforeEmpty,
+          "empty playlist does not repeatedly refetch page zero");
+
+    view.loadPlaylist(playlist(tracks()));
+    settle();
     QObject::connect(&view, &List::Tracks::filterChanged, &view,
                      [](int, int) { ++filterEvents; });
 

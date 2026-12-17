@@ -117,6 +117,19 @@ int main(int argc, char **argv)
         check(q.currentId() == 8, "reorder does not change current entry");
     }
 
+    // Batch play-next preserves order even on an empty or pending queue.
+    {
+        PlayQueue empty;
+        empty.playNextBatch(QJsonArray{track(1), track(2), track(3)});
+        check(equalIds(empty.upcomingEntries(), {1, 2, 3}),
+              "batch play-next keeps album order on an empty queue");
+        PlayQueue q;
+        q.setContext(tracks({1, 2, 3}), 1);
+        q.playNextBatch(QJsonArray{track(9), track(8)});
+        check(equalIds(q.upcomingEntries(), {2, 9, 8, 3}),
+              "batch play-next stays after pending start in order");
+    }
+
     // Play next added while a newly selected context is still resolving.
     {
         PlayQueue q;

@@ -109,10 +109,8 @@ Library::Library(QobuzBackend *backend, QWidget *parent)
             this, [this](const QJsonObject &result) {
         const qint64 deletedId = static_cast<qint64>(result["playlist_id"].toDouble());
         m_pendingOwnedPlaylists.remove(deletedId);
-        if (deletedId == m_openPlaylistId) {
+        if (deletedId == m_openPlaylistId)
             m_openPlaylistId = 0;
-            emit openPlaylistDeleted();
-        }
         refresh();
     });
     connect(m_tree, &QTreeWidget::itemClicked,

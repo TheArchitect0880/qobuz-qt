@@ -481,8 +481,10 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
             m_pendingPortraitUrl.clear();
             m_artLabel->setPixmap(roundedPixmap(pixmap, kPortraitSize, 14));
         }
-        if (m_pendingCovers.remove(url))
+        if (m_pendingCovers.remove(url)) {
+            m_failedCovers.remove(url);
             applyCoverToGrid(url, pixmap);
+        }
     });
     connect(&ArtworkCache::instance(), &ArtworkCache::failed, this,
             [this](const QString &url) {
@@ -634,6 +636,7 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     m_albumGrid->onGeometryChanged = [this] {
         if (m_coverResizeTimer)
             m_coverResizeTimer->start();
+        scheduleVisibleCovers();
     };
     contentLayout->addWidget(m_albumGrid);
     contentLayout->addStretch(1);
@@ -644,6 +647,21 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
             [this](QListWidgetItem *item) { activateAlbumItem(item); });
     connect(m_albumGrid, &QListWidget::customContextMenuRequested,
             this, &ArtistView::onAlbumContextMenu);
+    connect(m_albumGrid, &QListWidget::currentItemChanged, this,
+            [this](QListWidgetItem *current, QListWidgetItem *) {
+        if (!current || !m_scroll || !m_scroll->verticalScrollBar())
+            return;
+        const QRect rect = m_albumGrid->visualItemRect(current);
+        const QPoint top = m_albumGrid->viewport()->mapTo(
+            m_scroll->widget(), rect.topLeft());
+        QScrollBar *bar = m_scroll->verticalScrollBar();
+        const int viewHeight = m_scroll->viewport()->height();
+        if (top.y() < bar->value() + 6)
+            bar->setValue(qMax(bar->minimum(), top.y() - 6));
+        else if (top.y() + rect.height() > bar->value() + viewHeight - 6)
+            bar->setValue(qMin(bar->maximum(),
+                               top.y() + rect.height() - viewHeight + 6));
+    });
 
     connect(m_releaseRetryBtn, &QPushButton::clicked, this, [this] {
         const ArtistReleaseState state = m_releases.value(m_currentFilter);
@@ -656,6 +674,14 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
 
     m_scroll->setWidget(content);
     outerLayout->addWidget(m_scroll, 1);
+    m_coverViewportTimer = new QTimer(this);
+    m_coverViewportTimer->setSingleShot(true);
+    m_coverViewportTimer->setInterval(30);
+    connect(m_coverViewportTimer, &QTimer::timeout, this, &ArtistView::refreshVisibleCovers);
+    if (auto *bar = m_scroll->verticalScrollBar()) {
+        connect(bar, &QScrollBar::valueChanged, this,
+                [this] { scheduleVisibleCovers(); });
+    }
 
     // Header actions
     connect(m_playBtn, &QPushButton::clicked, this, [this] {
@@ -916,6 +942,7 @@ void ArtistView::rebuildAlbumGrid()
     if (!m_albumGrid)
         return;
     m_albumGrid->clear();
+    m_coverItems.clear();
     m_albumGrid->updateGridForCurrentWidth();
     const QSize cellSize = m_albumGrid->gridSize().isValid()
         ? m_albumGrid->gridSize()
@@ -960,14 +987,13 @@ void ArtistView::rebuildAlbumGrid()
                 tooltip << tr("Award: %1").arg(award);
         }
         item->setToolTip(tooltip.join(QStringLiteral("\n")));
-        if (!coverUrl.isEmpty()
-            && ArtworkCache::instance().pixmap(coverUrl).isNull()
-            && !m_failedCovers.contains(coverUrl))
-            queueCoverFetch(coverUrl);
+        if (!coverUrl.isEmpty())
+            m_coverItems[coverUrl].append(item);
     }
     refreshCoverPixmaps();
     m_albumGrid->setVisible(!state.items.isEmpty());
     m_albumGrid->scheduleGeometryUpdate();
+    scheduleVisibleCovers();
     if (m_pendingScrollRestore >= 0 && state.loaded)
         scheduleScrollRestore();
 }
@@ -1226,14 +1252,49 @@ void ArtistView::applyCoverToGrid(const QString &url, const QPixmap &pixmap)
 {
     if (!m_albumGrid || pixmap.isNull())
         return;
+    const auto it = m_coverItems.constFind(url);
+    if (it == m_coverItems.constEnd())
+        return;
     const QPixmap scaled = scaledCoverPixmap(
         pixmap, m_albumGrid->coverSize(), m_albumGrid->devicePixelRatioF());
-    for (int i = 0; i < m_albumGrid->count(); ++i) {
-        QListWidgetItem *item = m_albumGrid->item(i);
-        if (item && item->data(CoverUrlRole).toString() == url)
+    for (QListWidgetItem *item : *it) {
+        if (item)
             item->setData(CoverPixmapRole, scaled);
     }
     m_albumGrid->viewport()->update();
+}
+
+void ArtistView::scheduleVisibleCovers()
+{
+    if (m_coverViewportTimer)
+        m_coverViewportTimer->start();
+}
+
+void ArtistView::refreshVisibleCovers()
+{
+    if (!m_albumGrid || !m_albumGrid->isVisible() || !isVisible()
+        || !m_scroll || !m_scroll->viewport())
+        return;
+    QRect visible = m_scroll->viewport()->rect().adjusted(0, -160, 0, 160);
+    for (int i = 0; i < m_albumGrid->count(); ++i) {
+        QListWidgetItem *item = m_albumGrid->item(i);
+        if (!item)
+            continue;
+        const QRect itemRect = m_albumGrid->visualItemRect(item);
+        const QPoint mappedTopLeft = m_albumGrid->viewport()->mapTo(
+            m_scroll->viewport(), itemRect.topLeft());
+        if (!visible.intersects(QRect(mappedTopLeft, itemRect.size())))
+            continue;
+        const QString coverUrl = item->data(CoverUrlRole).toString();
+        if (coverUrl.isEmpty() || !item->data(CoverPixmapRole).value<QPixmap>().isNull()
+            || m_pendingCovers.contains(coverUrl) || m_failedCovers.contains(coverUrl))
+            continue;
+        if (!ArtworkCache::instance().pixmap(coverUrl).isNull()) {
+            applyCoverToGrid(coverUrl, ArtworkCache::instance().pixmap(coverUrl));
+            continue;
+        }
+        queueCoverFetch(coverUrl);
+    }
 }
 
 void ArtistView::refreshCoverPixmaps()
@@ -1347,6 +1408,12 @@ void ArtistView::hideEvent(QHideEvent *event)
 {
     cancelPendingDeepShuffle();
     QWidget::hideEvent(event);
+}
+
+void ArtistView::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    scheduleVisibleCovers();
 }
 
 void ArtistView::cancelPendingDeepShuffle()

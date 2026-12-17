@@ -81,7 +81,17 @@ Tracks::Tracks(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
         if (items.isEmpty())
             return;
 
-        if (wantedTrackId > 0) {
+        const qint64 wantedPlaylistTrackId = m_pendingPlayPlaylistTrackId;
+        m_pendingPlayPlaylistTrackId = 0;
+        if (wantedPlaylistTrackId > 0) {
+            for (int i = 0; i < items.size(); ++i) {
+                if (static_cast<qint64>(items[i].toObject()["playlist_track_id"].toDouble())
+                    == wantedPlaylistTrackId) {
+                    startRow = i;
+                    break;
+                }
+            }
+        } else if (wantedTrackId > 0) {
             for (int i = 0; i < items.size(); ++i) {
                 if (static_cast<qint64>(items[i].toObject()["id"].toDouble()) == wantedTrackId) {
                     startRow = i;
@@ -89,6 +99,7 @@ Tracks::Tracks(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
                 }
             }
         }
+        m_fullLoadConsumedPlaylistId = id;
 
         m_applyingPendingPlay = true;
         m_queue->setContext(items, startRow);
@@ -117,7 +128,16 @@ void Tracks::clearPendingPlay()
     m_pendingPlayAllShuffle = false;
     m_pendingPlayRow = 0;
     m_pendingPlayTrackId = 0;
+    m_pendingPlayPlaylistTrackId = 0;
     m_pendingContextGeneration = 0;
+}
+
+bool Tracks::takePlaybackFullLoad(qint64 playlistId)
+{
+    if (m_fullLoadConsumedPlaylistId != playlistId)
+        return false;
+    m_fullLoadConsumedPlaylistId = 0;
+    return true;
 }
 
 void Tracks::loadTracks(const QJsonArray &tracks)
@@ -162,6 +182,7 @@ void Tracks::loadPlaylist(const QJsonObject &playlist)
     m_playlistTrackTotal = tracksObj["total"].toInt(items.size());
     m_playlistLoadedCount = offset + items.size();
     m_playlistLoadingMore = false;
+    m_playlistLoadFailed = false;
     m_model->setTracks(items, /*usePosition=*/true);
     maybeLoadMorePlaylistTracks();
 }
@@ -192,8 +213,13 @@ void Tracks::appendPlaylistPage(const QJsonObject &playlist)
     if (!items.isEmpty()) {
         m_model->appendTracks(items, /*usePosition=*/true);
         m_playlistLoadedCount = offset + items.size();
+        m_playlistLoadFailed = false;
     } else {
+        // An empty page before the advertised total must not refetch the same
+        // offset in a tight loop.
         m_playlistLoadedCount = qMax(m_playlistLoadedCount, offset);
+        if (m_playlistTrackTotal > m_playlistLoadedCount)
+            m_playlistLoadFailed = true;
     }
 
     m_playlistLoadingMore = false;
@@ -224,7 +250,7 @@ void Tracks::applyFilter()
         return;
     const int rows = m_model->rowCount();
     const bool active = !m_filterText.isEmpty();
-    QVector<bool> visibleRows(rows, false);
+    QVector<bool> visibleRows(rows, !active);
     int visibleTracks = 0;
     int totalTracks = 0;
 
@@ -276,6 +302,16 @@ void Tracks::applyFilter()
     m_visibleTrackCount = visibleTracks;
     m_totalTrackCount = totalTracks;
     emit filterChanged(m_visibleTrackCount, m_totalTrackCount);
+    if (active)
+        maybeLoadMorePlaylistTracks();
+}
+
+void Tracks::onPlaylistPageFailed(qint64 playlistId, int offset, const QString &)
+{
+    if (playlistId != m_playlistId || offset != m_playlistLoadedCount)
+        return;
+    m_playlistLoadingMore = false;
+    m_playlistLoadFailed = true;
 }
 
 void Tracks::setPlaylistContext(qint64 playlistId, bool isOwned)
@@ -355,6 +391,7 @@ void Tracks::playAll(bool shuffle)
         m_pendingPlayAllShuffle = shuffle;
         m_pendingPlayRow = 0;
         m_pendingPlayTrackId = 0;
+        m_pendingPlayPlaylistTrackId = 0;
         m_pendingContextGeneration = m_queue->contextGeneration();
         m_backend->getPlaylistAll(m_playlistId);
         return;
@@ -375,11 +412,11 @@ void Tracks::maybeLoadMorePlaylistTracks()
 {
     if (m_playlistId <= 0)
         return;
-    if (m_pendingPlayAll)
+    if (m_pendingPlayAll || m_playlistLoadFailed)
         return;
     if (m_playlistLoadingMore)
         return;
-    if (m_playlistTrackTotal > 0 && m_playlistLoadedCount >= m_playlistTrackTotal)
+    if (m_playlistLoadedCount >= m_playlistTrackTotal)
         return;
 
     QScrollBar *bar = verticalScrollBar();
@@ -405,11 +442,14 @@ void Tracks::onDoubleClicked(const QModelIndex &index)
         for (int r = 0; r < index.row(); ++r)
             if (!m_model->trackAt(r).isDiscHeader) ++filteredRow;
         const QJsonArray tracks = m_model->currentTracksJson();
+        const qint64 playlistTrackId =
+            m_model->data(index, TrackListModel::PlaylistTrackIdRole).toLongLong();
         clearPendingPlay();
         if (m_playlistId > 0 && m_playlistTrackTotal > tracks.size()) {
             m_pendingPlayAll = true;
             m_pendingPlayRow = filteredRow;
             m_pendingPlayTrackId = id;
+            m_pendingPlayPlaylistTrackId = playlistTrackId;
             m_pendingContextGeneration = m_queue->contextGeneration();
             m_backend->getPlaylistAll(m_playlistId);
             return;
@@ -470,13 +510,16 @@ void Tracks::onContextMenu(const QPoint &pos)
     int filteredRow = 0;
     for (int r = 0; r < index.row(); ++r)
         if (!m_model->trackAt(r).isDiscHeader) ++filteredRow;
-    connect(playNow, &QAction::triggered, this, [this, id, filteredRow] {
+    const qint64 clickedPlaylistTrackId =
+        m_model->data(index, TrackListModel::PlaylistTrackIdRole).toLongLong();
+    connect(playNow, &QAction::triggered, this, [this, id, filteredRow, clickedPlaylistTrackId] {
         const QJsonArray tracks = m_model->currentTracksJson();
         clearPendingPlay();
         if (m_playlistId > 0 && m_playlistTrackTotal > tracks.size()) {
             m_pendingPlayAll = true;
             m_pendingPlayRow = filteredRow;
             m_pendingPlayTrackId = id;
+            m_pendingPlayPlaylistTrackId = clickedPlaylistTrackId;
             m_pendingContextGeneration = m_queue->contextGeneration();
             m_backend->getPlaylistAll(m_playlistId);
             return;
@@ -485,8 +528,8 @@ void Tracks::onContextMenu(const QPoint &pos)
         emit playTrackRequested(id);
     });
     connect(playNext, &QAction::triggered, this, [this, selectedTracks] {
-        for (int i = selectedTracks.size() - 1; i >= 0; --i)
-            m_queue->playNext(selectedTracks[i]);
+        m_queue->playNextBatch(QJsonArray::fromVariantList(
+            QVariantList(selectedTracks.begin(), selectedTracks.end())));
     });
     connect(addQueue, &QAction::triggered, this, [this, selectedTracks] {
         for (const auto &t : selectedTracks)

@@ -56,6 +56,8 @@ namespace List
         QString filterText() const { return m_filterText; }
         int visibleTrackCount() const { return m_visibleTrackCount; }
         int totalTrackCount() const { return m_totalTrackCount; }
+        void onPlaylistPageFailed(qint64 playlistId, int offset, const QString &error);
+        bool takePlaybackFullLoad(qint64 playlistId);
 
     signals:
         void playTrackRequested(qint64 trackId);
@@ -82,11 +84,14 @@ namespace List
         bool            m_applyingPendingPlay = false;
         int             m_pendingPlayRow = 0;
         qint64          m_pendingPlayTrackId = 0;
+        qint64          m_pendingPlayPlaylistTrackId = 0;
+        qint64          m_fullLoadConsumedPlaylistId = 0;
         quint64         m_pendingContextGeneration = 0;
         QVector<QPair<qint64, QString>> m_userPlaylists;
         QString         m_filterText;
         int             m_visibleTrackCount = 0;
         int             m_totalTrackCount = 0;
+        bool            m_playlistLoadFailed = false;
 
         void maybeLoadMorePlaylistTracks();
         void clearPendingPlay();

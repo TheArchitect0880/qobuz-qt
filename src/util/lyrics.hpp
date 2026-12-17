@@ -81,10 +81,8 @@ inline Parsed parse(const QString &rawLyrics)
             if (close < 0)
                 break;
             const qint64 timestamp = parseTimestampTag(rest.mid(1, close - 1));
-            if (timestamp < 0) {
-                stamps.clear();
+            if (timestamp < 0)
                 break;
-            }
             stamps.append(timestamp);
             rest = rest.mid(close + 1).trimmed();
         }

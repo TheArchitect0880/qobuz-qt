@@ -4,6 +4,8 @@
 #include <QJsonValue>
 #include <QColor>
 #include <QIcon>
+#include <QHash>
+#include <QQueue>
 #include <algorithm>
 
 TrackListModel::TrackListModel(QObject *parent)
@@ -154,9 +156,7 @@ void TrackListModel::appendTracks(const QJsonArray &tracks,
     endInsertRows();
 
     if (!m_hasMultipleDiscs && m_sortColumn >= 0) {
-        emit layoutAboutToBeChanged();
-        sortData(m_sortColumn, m_sortOrder);
-        emit layoutChanged();
+        sortDataKeepingSelection(m_sortColumn, m_sortOrder);
         emit sortApplied();
     }
 }
@@ -361,6 +361,39 @@ void TrackListModel::sortData(int column, Qt::SortOrder order)
     std::stable_sort(m_tracks.begin(), m_tracks.end(), cmp);
 }
 
+void TrackListModel::sortDataKeepingSelection(int column, Qt::SortOrder order)
+{
+    const auto identity = [](const TrackItem &t) {
+        return QStringLiteral("%1|%2|%3|%4|%5|%6")
+            .arg(t.id).arg(t.playlistTrackId).arg(t.title, t.artist, t.album)
+            .arg(t.isDiscHeader ? t.discNumber : 0);
+    };
+    QVector<QString> oldKeys;
+    oldKeys.reserve(m_tracks.size());
+    for (const TrackItem &t : m_tracks)
+        oldKeys.append(identity(t));
+    emit layoutAboutToBeChanged();
+    sortData(column, order);
+    QHash<QString, QQueue<int>> newRows;
+    for (int row = 0; row < m_tracks.size(); ++row)
+        newRows[identity(m_tracks.at(row))].enqueue(row);
+    QVector<int> oldToNew(oldKeys.size(), -1);
+    for (int oldRow = 0; oldRow < oldKeys.size(); ++oldRow) {
+        QQueue<int> &rows = newRows[oldKeys.at(oldRow)];
+        if (!rows.isEmpty())
+            oldToNew[oldRow] = rows.dequeue();
+    }
+    const QModelIndexList persistent = persistentIndexList();
+    for (const QModelIndex &index : persistent) {
+        if (!index.isValid() || index.row() < 0 || index.row() >= oldToNew.size())
+            continue;
+        const int newRow = oldToNew.at(index.row());
+        if (newRow >= 0 && newRow != index.row())
+            changePersistentIndex(index, createIndex(newRow, index.column()));
+    }
+    emit layoutChanged();
+}
+
 void TrackListModel::sort(int column, Qt::SortOrder order)
 {
     m_sortColumn = column;
@@ -369,9 +402,7 @@ void TrackListModel::sort(int column, Qt::SortOrder order)
     // Multi-disc albums keep their disc-ordered layout; don't re-sort
     if (m_hasMultipleDiscs || m_tracks.isEmpty()) return;
 
-    emit layoutAboutToBeChanged();
-    sortData(column, order);
-    emit layoutChanged();
+    sortDataKeepingSelection(column, order);
 
     emit sortApplied();
 }

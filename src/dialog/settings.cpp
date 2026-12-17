@@ -11,6 +11,7 @@
 #include <QFileDialog>
 #include <QNetworkReply>
 #include <QScrollArea>
+#include <QPointer>
 
 SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 {
@@ -178,6 +179,19 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
     layout->addWidget(buttons);
 
     connect(m_lastFmConnect, &QPushButton::clicked, this, &SettingsDialog::onLastFmConnect);
+    const auto invalidateLastFmSession = [this] {
+        ++m_lastFmConnectAttempt;
+        m_newLastFmSessionKey.clear();
+        m_lastFmSessionFingerprint.clear();
+        m_lastFmConnect->setEnabled(true);
+        m_lastFmStatus->setText(tr("Credentials changed — connect again."));
+        m_lastFmStatus->setStyleSheet(QStringLiteral("color: gray;"));
+    };
+    for (QLineEdit *edit : {m_lastFmApiKey, m_lastFmApiSecret,
+                            m_lastFmUsername, m_lastFmPassword}) {
+        connect(edit, &QLineEdit::textEdited, this,
+                [invalidateLastFmSession] { invalidateLastFmSession(); });
+    }
     connect(browseDownloadFolder, &QPushButton::clicked, this, [this] {
         const QString dir = QFileDialog::getExistingDirectory(
             this,
@@ -188,6 +202,13 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
     });
     connect(buttons, &QDialogButtonBox::accepted, this, [this] { applyChanges(); accept(); });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+}
+
+QString SettingsDialog::lastFmFingerprint() const
+{
+    return m_lastFmApiKey->text().trimmed() + QLatin1Char('\n')
+        + m_lastFmApiSecret->text().trimmed() + QLatin1Char('\n')
+        + m_lastFmUsername->text().trimmed();
 }
 
 void SettingsDialog::applyChanges()
@@ -213,8 +234,11 @@ void SettingsDialog::applyChanges()
     AppSettings::instance().setLastFmEnabled(m_lastFmEnabled->isChecked());
     AppSettings::instance().setLastFmApiKey(m_lastFmApiKey->text().trimmed());
     AppSettings::instance().setLastFmApiSecret(m_lastFmApiSecret->text().trimmed());
-    if (!m_newLastFmSessionKey.isEmpty())
+    if (!m_newLastFmSessionKey.isEmpty()
+        && m_lastFmSessionFingerprint == lastFmFingerprint()
+        && m_lastFmConnect->isEnabled()) {
         AppSettings::instance().setLastFmSessionKey(m_newLastFmSessionKey);
+    }
 }
 
 void SettingsDialog::onLastFmConnect()
@@ -231,24 +255,34 @@ void SettingsDialog::onLastFmConnect()
     }
 
     m_lastFmConnect->setEnabled(false);
+    m_newLastFmSessionKey.clear();
+    m_lastFmSessionFingerprint.clear();
     m_lastFmStatus->setText(tr("Connecting…"));
     m_lastFmStatus->setStyleSheet("color: gray;");
+    const quint64 attempt = ++m_lastFmConnectAttempt;
+    const QString fingerprint = lastFmFingerprint();
+    QPointer<SettingsDialog> self(this);
 
     // Reuse LastFmScrobbler::authenticate as a utility (temp instance)
     auto *tmp = new LastFmScrobbler(this);
     tmp->authenticate(
         username,
         password,
-        [this, tmp](bool ok, const QString &err, const QString &sessionKey) {
+        [self, attempt, fingerprint, tmp](bool ok, const QString &err, const QString &sessionKey) {
             tmp->deleteLater();
-            m_lastFmConnect->setEnabled(true);
+            if (!self || attempt != self->m_lastFmConnectAttempt)
+                return;
+            self->m_lastFmConnect->setEnabled(true);
             if (ok) {
-                m_newLastFmSessionKey = sessionKey;
-                m_lastFmStatus->setText(tr("Connected — press OK to save"));
-                m_lastFmStatus->setStyleSheet("color: green;");
+                self->m_newLastFmSessionKey = sessionKey;
+                self->m_lastFmSessionFingerprint = fingerprint;
+                self->m_lastFmStatus->setText(tr("Connected — press OK to save"));
+                self->m_lastFmStatus->setStyleSheet("color: green;");
             } else {
-                m_lastFmStatus->setText(tr("Error: %1").arg(err));
-                m_lastFmStatus->setStyleSheet("color: red;");
+                self->m_newLastFmSessionKey.clear();
+                self->m_lastFmSessionFingerprint.clear();
+                self->m_lastFmStatus->setText(tr("Error: %1").arg(err));
+                self->m_lastFmStatus->setStyleSheet("color: red;");
             }
         },
         apiKey,

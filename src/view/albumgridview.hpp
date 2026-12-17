@@ -45,7 +45,7 @@ private:
     QTimer *m_coverScanTimer = nullptr;
     QHash<QString, QVector<QListWidgetItem *>> m_coverItems;
     QSet<QString> m_pendingCovers;
-    QSet<QString> m_failedCovers;
+    QHash<QString, qint64> m_failedCovers;
     int m_coverSize = 162;
     int m_gridColumns = 1;
     bool m_inLayout = false;

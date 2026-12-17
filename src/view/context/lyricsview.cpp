@@ -67,11 +67,13 @@ void LyricsView::setLyrics(const QString &lyrics)
     rebuildDocument();
     if (m_synced) {
         m_activeLine = LyricsParser::activeLine(m_lines, m_positionMs);
-        applyActiveLine(false);
+        applyActiveLine(true);
     } else {
         setExtraSelections({});
     }
     verticalScrollBar()->setValue(0);
+    if (m_synced && m_activeLine >= 0)
+        scrollToLine(m_activeLine);
 }
 
 void LyricsView::rebuildDocument()
@@ -104,8 +106,11 @@ void LyricsView::setPositionMs(qint64 positionMs)
     if (!m_synced)
         return;
     const int active = LyricsParser::activeLine(m_lines, positionMs);
-    if (active == m_activeLine)
+    if (active == m_activeLine) {
+        if (isVisible())
+            scrollToLine(active);
         return;
+    }
     m_activeLine = active;
     applyActiveLine(isVisible());
 }
@@ -152,6 +157,8 @@ void LyricsView::mouseReleaseEvent(QMouseEvent *event)
 {
     QTextBrowser::mouseReleaseEvent(event);
     if (!m_synced || event->button() != Qt::LeftButton)
+        return;
+    if (textCursor().hasSelection())
         return;
     const QTextCursor cursor = cursorForPosition(event->position().toPoint());
     const int index = cursor.blockNumber();

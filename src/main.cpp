@@ -79,6 +79,10 @@ int main(int argc, char *argv[])
     ));
 
     auto *backend = new QobuzBackend(&app);
+    if (!backend->isValid()) {
+        qCritical("Failed to initialize Qobuz backend");
+        return 1;
+    }
     MainWindow window(backend);
     window.show();
 

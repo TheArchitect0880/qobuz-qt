@@ -83,7 +83,7 @@ target_sources(qobuz-qt PRIVATE
     util/albumqueuehelper.hpp
 )
 
-if (USE_DBUS)
+if (USE_DBUS AND Qt6DBus_FOUND)
     target_sources(qobuz-qt PRIVATE
         backend/mpris.hpp
         backend/mpris.cpp

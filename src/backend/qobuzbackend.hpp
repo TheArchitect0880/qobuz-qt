@@ -32,9 +32,11 @@ class QobuzBackend : public QObject
 public:
     explicit QobuzBackend(QObject *parent = nullptr);
     ~QobuzBackend() override;
+    bool isValid() const { return m_backend != nullptr; }
 
     // --- auth ---
     void login(const QString &email, const QString &password);
+    void cancelLogin();
     void setToken(const QString &token);
     void restoreSession(const QString &token, const QString &refreshToken, qint64 expiresAt);
     void logout();
@@ -155,6 +157,7 @@ signals:
     void awardAlbumsFailed(const QString &awardId, const QString &genreIds,
                            int offset, const QString &error, quint64 requestId);
     void playlistLoaded(const QJsonObject &playlist);
+    void playlistPageFailed(qint64 playlistId, int offset, const QString &error);
     void playlistCreated(const QJsonObject &playlist);
     void playlistUpdated(qint64 playlistId, const QString &name);
     void playlistDuplicated(const QJsonObject &playlist);
@@ -207,6 +210,10 @@ private:
     QTimer *m_positionTimer = nullptr;
     quint64 m_nextRequestId = 1;
     quint64 m_latestNavRequest = 0;
+    quint64 m_latestFavTracksRequest = 0;
+    quint64 m_latestFavAlbumsRequest = 0;
+    quint64 m_latestFavArtistsRequest = 0;
+    quint64 m_activeLoginRequest = 0;
 
     // Static trampoline called from Rust threads
     static void eventTrampoline(void *userdata, int eventType, const char *json);

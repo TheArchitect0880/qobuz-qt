@@ -92,7 +92,7 @@ View::View(QobuzBackend *backend, QWidget *parent)
     connect(m_albumBtn, &QPushButton::clicked, this, [this] {
         QString albumId = m_currentTrack["album"].toObject()["id"].toString();
         if (albumId.isEmpty()) {
-            const auto &idVal = m_currentTrack["album"].toObject()["id"];
+            const QJsonValue idVal = m_currentTrack["album"].toObject()["id"];
             if (idVal.isDouble())
                 albumId = QString::number(static_cast<qint64>(idVal.toDouble()));
         }

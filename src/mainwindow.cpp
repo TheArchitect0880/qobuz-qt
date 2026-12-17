@@ -12,6 +12,7 @@
 #include <QApplication>
 #include <QAbstractButton>
 #include <QAbstractSpinBox>
+#include <QAbstractItemView>
 #include <QComboBox>
 #include <QMenuBar>
 #include <QSlider>
@@ -30,6 +31,7 @@
 #include <QEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <algorithm>
 
 namespace
 {
@@ -98,19 +100,6 @@ MainWindow::MainWindow(QobuzBackend *backend, QWidget *parent)
         if (!m_sidePanel->isVisible())
             m_sidePanel->setVisible(true);
         m_sidePanel->focusSearchBox();
-    });
-
-    // Space toggles play/pause (skip if typing in a text field)
-    auto *playPauseShortcut = new QShortcut(Qt::Key_Space, this);
-    connect(playPauseShortcut, &QShortcut::activated, this, [this] {
-        QWidget *focus = QApplication::focusWidget();
-        if (qobject_cast<QLineEdit *>(focus)
-            || qobject_cast<QAbstractSpinBox *>(focus)
-            || qobject_cast<QAbstractButton *>(focus)
-            || qobject_cast<QComboBox *>(focus)
-            || qobject_cast<QSlider *>(focus))
-            return;
-        m_playbackController->togglePlayPause();
     });
 
     // Apply playback options from saved settings
@@ -202,6 +191,21 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
     }
     if (event->type() == QEvent::KeyPress) {
         auto *key = static_cast<QKeyEvent *>(event);
+        if (key->key() == Qt::Key_Space && !key->isAutoRepeat()
+            && !key->modifiers()) {
+            QWidget *focus = QApplication::focusWidget();
+            if (!m_loginDialogOpen && !QApplication::activeModalWidget()
+                && !QApplication::activePopupWidget()
+                && !qobject_cast<QLineEdit *>(focus)
+                && !qobject_cast<QAbstractSpinBox *>(focus)
+                && !qobject_cast<QAbstractButton *>(focus)
+                && !qobject_cast<QComboBox *>(focus)
+                && !qobject_cast<QSlider *>(focus)
+                && !qobject_cast<QAbstractItemView *>(focus)) {
+                m_playbackController->togglePlayPause();
+                return true;
+            }
+        }
         if (key->key() == Qt::Key_Back || key->key() == Qt::Key_Forward) {
             QWidget *target = qobject_cast<QWidget *>(watched);
             if (target && isVisible() && isActiveWindow() && !m_loginDialogOpen
@@ -309,11 +313,19 @@ void MainWindow::restoreDockSizes()
                 size = QSize(legacyWidth, 0);
         }
 
-        if (size.width() > 0) {
+        const auto inSameTabGroup = [&](const QList<QDockWidget *> &docks) {
+            for (QDockWidget *existing : docks) {
+                if (tabifiedDockWidgets(existing).contains(dock)
+                    || tabifiedDockWidgets(dock).contains(existing))
+                    return true;
+            }
+            return false;
+        };
+        if (size.width() > 0 && !inSameTabGroup(horizontalDocks[area])) {
             horizontalDocks[area].append(dock);
             horizontalSizes[area].append(size.width());
         }
-        if (size.height() > 0) {
+        if (size.height() > 0 && !inSameTabGroup(verticalDocks[area])) {
             verticalDocks[area].append(dock);
             verticalSizes[area].append(size.height());
         }
@@ -391,12 +403,12 @@ void MainWindow::setupMpris()
     connect(m_mpris->player(), &MprisPlayerAdaptor::previousRequested,
             m_playbackController, &PlaybackController::playPrevious);
     connect(m_mpris->player(), &MprisPlayerAdaptor::seekRequested, m_backend, [this](qlonglong offsetMicroseconds) {
-        qint64 newPos = m_backend->position() + (offsetMicroseconds / 1000000LL);
-        if (newPos < 0) newPos = 0;
-        m_backend->seek(newPos);
+        const qint64 currentMs = static_cast<qint64>(m_backend->positionMs());
+        const qint64 newPos = qMax<qint64>(0, currentMs + offsetMicroseconds / 1000LL);
+        m_backend->seekMs(static_cast<quint64>(newPos));
     });
     connect(m_mpris->player(), &MprisPlayerAdaptor::seekToRequested, m_backend, [this](qlonglong positionMicroseconds) {
-        m_backend->seek(positionMicroseconds / 1000000LL);
+        m_backend->seekMs(static_cast<quint64>(qMax<qlonglong>(0, positionMicroseconds / 1000LL)));
     });
     connect(m_mpris->player(), &MprisPlayerAdaptor::volumeChangeRequested, m_backend, [this](double vol) {
         m_backend->setVolume(vol * 100);
@@ -430,6 +442,8 @@ void MainWindow::connectBackendSignals()
     connect(m_backend, &QobuzBackend::authExpired,
             this, &MainWindow::handleAuthExpired);
     connect(m_backend, &QobuzBackend::userLoaded, this, [this](const QJsonObject &user) {
+        if (!m_signedIn)
+            return;
         const qint64 id = static_cast<qint64>(user["id"].toDouble());
         if (id > 0) {
             AppSettings::instance().setUserId(id);
@@ -451,6 +465,13 @@ void MainWindow::connectBackendSignals()
     connect(m_backend, &QobuzBackend::deepShuffleTracksLoaded,
             m_content, &MainContent::onDeepShuffleTracks);
     connect(m_backend, &QobuzBackend::playlistLoaded,   this, &MainWindow::onPlaylistLoaded);
+    connect(m_backend, &QobuzBackend::playlistPageFailed, this,
+            [this](qint64 playlistId, int offset, const QString &error) {
+        if (m_currentNav.type != NavType::Playlist || m_currentNav.numericId != playlistId)
+            return;
+        m_content->tracksList()->onPlaylistPageFailed(playlistId, offset, error);
+        statusBar()->showMessage(tr("Could not load more playlist tracks: %1").arg(error), 6000);
+    });
     connect(m_backend, &QobuzBackend::playlistCreated,   this, &MainWindow::onPlaylistCreated);
     connect(m_backend, &QobuzBackend::playlistUpdated, this,
             [this](qint64 playlistId, const QString &name) {
@@ -464,27 +485,47 @@ void MainWindow::connectBackendSignals()
             tr("Playlist duplicated: %1").arg(playlist["name"].toString()), 4000);
     });
     connect(m_backend, &QobuzBackend::playlistTrackAdded, this, [this](qint64 playlistId) {
-        // Refresh the currently shown playlist if a track was added to it
-        if (m_content->tracksList()->playlistId() == playlistId)
+        // Refresh the currently shown playlist only; a stale track view must
+        // not cancel an album/artist navigation already in flight.
+        if (m_currentNav.type == NavType::Playlist && m_currentNav.numericId == playlistId)
             m_backend->getPlaylist(playlistId);
         statusBar()->showMessage(tr("Track added to playlist"), 3000);
     });
     connect(m_backend, &QobuzBackend::playlistDeleted, this, [this](const QJsonObject &result) {
         const qint64 deletedId = static_cast<qint64>(result["playlist_id"].toDouble());
-        if (m_currentNav.type == NavType::Playlist && m_currentNav.numericId == deletedId)
-            m_currentNav = NavEntry{};
+        if (deletedId <= 0)
+            return;
+        auto matchesDeleted = [deletedId](const NavEntry &entry) {
+            return entry.type == NavType::Playlist && entry.numericId == deletedId;
+        };
+        m_navHistory.erase(
+            std::remove_if(m_navHistory.begin(), m_navHistory.end(), matchesDeleted),
+            m_navHistory.end());
+        m_forwardHistory.erase(
+            std::remove_if(m_forwardHistory.begin(), m_forwardHistory.end(), matchesDeleted),
+            m_forwardHistory.end());
+        if (!matchesDeleted(m_currentNav)) {
+            updateNavigationActions();
+            return;
+        }
+        m_backend->invalidatePendingNavigation();
+        m_currentNav = NavEntry{};
+        m_content->showWelcome();
+        m_library->setActiveItem(List::Library::ActiveItem::None);
+        updateNavigationActions();
+        statusBar()->showMessage(tr("Playlist deleted"), 3000);
     });
     connect(m_backend, &QobuzBackend::playlistSubscribed, this, [this](qint64 playlistId) {
         m_userPlaylistIds.insert(playlistId);
         m_library->refresh();
-        if (m_content->tracksList()->playlistId() == playlistId)
+        if (m_currentNav.type == NavType::Playlist && m_currentNav.numericId == playlistId)
             m_content->setCurrentPlaylistFollowed(true);
         statusBar()->showMessage(tr("Playlist followed"), 3000);
     });
     connect(m_backend, &QobuzBackend::playlistUnsubscribed, this, [this](qint64 playlistId) {
         m_userPlaylistIds.remove(playlistId);
         m_library->refresh();
-        if (m_content->tracksList()->playlistId() == playlistId)
+        if (m_currentNav.type == NavType::Playlist && m_currentNav.numericId == playlistId)
             m_content->setCurrentPlaylistFollowed(false);
         statusBar()->showMessage(tr("Playlist unfollowed"), 3000);
     });
@@ -909,7 +950,7 @@ void MainWindow::tryRestoreSession()
     AppSettings &settings = AppSettings::instance();
     m_rememberLogin = settings.rememberLogin();
 
-    if (!m_rememberLogin) {
+    if (!m_rememberLogin || settings.sessionRestoreBlocked()) {
         clearStoredAuth(false);
         QTimer::singleShot(200, this, [this] { showLoginDialog(); });
         return;
@@ -926,23 +967,31 @@ void MainWindow::tryRestoreSession()
     const QString legacyRefresh = settings.authRefreshToken();
     const bool hasLegacy = !legacyToken.isEmpty() || !legacyRefresh.isEmpty();
     if (hasLegacy) {
-        if (loadResult != StoredAuthLoadResult::Found) {
-            StoredAuthCredentials legacy;
-            legacy.token = legacyToken;
-            legacy.refreshToken = legacyRefresh;
-            legacy.expiresAt = settings.authExpiresAt();
+        StoredAuthCredentials legacy;
+        legacy.token = legacyToken;
+        legacy.refreshToken = legacyRefresh;
+        legacy.expiresAt = settings.authExpiresAt();
+        if (loadResult == StoredAuthLoadResult::NotFound) {
+            // Migrate only after the secure write definitely succeeded.
             QString storeError;
             if (m_backend->storeStoredAuth(legacy, &storeError)) {
                 stored = legacy;
                 storageWarning.clear();
+                settings.clearStoredAuthTokens();
             } else {
                 storageWarning = storeError;
-                // Still allow this run to use the session after removing the
-                // plaintext copy from QSettings.
                 stored = legacy;
             }
+        } else if (loadResult == StoredAuthLoadResult::Found) {
+            settings.clearStoredAuthTokens();
+        } else {
+            // Keyring read failed: use the legacy session for this run but do
+            // not delete the only copy or overwrite an unreadable entry.
+            stored = legacy;
+            storageWarning = keyringError.isEmpty()
+                ? tr("Credential store unavailable")
+                : keyringError;
         }
-        settings.clearStoredAuthTokens();
     }
 
     if (stored.token.isEmpty() && stored.refreshToken.isEmpty()) {
@@ -1044,6 +1093,7 @@ void MainWindow::restoreQueueState()
         m_toolBar->setCurrentTrack(current);
         m_contextView->setRestoredTrack(current);
         m_restoredPositionMs = savedPosition;
+        onTrackChanged(current);
         if (savedPosition > 0) {
             m_playbackController->restorePosition(
                 m_queue->currentEntryUid(), savedPosition);
@@ -1071,8 +1121,10 @@ void MainWindow::saveQueueState()
     QJsonObject state = m_queue->toJson();
     // Idle after EOF/stop has no resumable position; only a just-restored
     // queue keeps its saved target while waiting for Play.
-    const quint64 position = m_backend->state() == 0
+    quint64 position = m_backend->state() == 0
         ? m_restoredPositionMs : m_backend->positionMs();
+    if (m_playbackController->pendingRestoreSeekMs() > 0)
+        position = m_playbackController->pendingRestoreSeekMs();
     state["position_ms"] = static_cast<qint64>(position);
     state["user_id"] = settings.userId();
     const QByteArray raw = QJsonDocument(state).toJson(QJsonDocument::Compact);
@@ -1117,6 +1169,8 @@ void MainWindow::handleAuthExpired(const QString &reason)
 {
     m_restoringSessionRefresh = false;
     m_restorePending = false;
+    AppSettings::instance().setSessionRestoreBlocked(true);
+    m_backend->logout();
     clearStoredAuth(false);
     AppSettings &settings = AppSettings::instance();
     settings.setDisplayName(QString());
@@ -1150,10 +1204,14 @@ void MainWindow::persistStoredAuth(const QString &token,
     credentials.expiresAt = expiresAt;
     QString error;
     if (!m_backend->storeStoredAuth(credentials, &error)) {
+        // Never silently fall back to a previous account's keyring entry.
+        AppSettings::instance().setSessionRestoreBlocked(true);
         const QString message = tr("Could not save session securely: %1").arg(error);
         QTimer::singleShot(0, this, [this, message] {
             statusBar()->showMessage(message, 8000);
         });
+    } else {
+        AppSettings::instance().setSessionRestoreBlocked(false);
     }
 }
 
@@ -1226,6 +1284,7 @@ void MainWindow::clearUserData()
 
 void MainWindow::signOut()
 {
+    AppSettings::instance().setSessionRestoreBlocked(true);
     m_backend->invalidatePendingNavigation();
     clearStoredAuth(true);
     m_backend->logout();
@@ -1289,6 +1348,9 @@ void MainWindow::openLoginDialog(const QString &message)
         dlg->setBusy(true);
         m_backend->login(email, password);
     });
+    connect(dlg, &QDialog::rejected, this, [this] {
+        m_backend->cancelLogin();
+    });
     connect(m_backend, &QobuzBackend::loginSuccess, dlg, [dlg](const QString &, const QString &, qint64, const QJsonObject &) {
         dlg->accept();
     });
@@ -1315,10 +1377,13 @@ void MainWindow::onLoginSuccess(const QString &token, const QString &refreshToke
     updateAuthActions();
 
     AppSettings &settings = AppSettings::instance();
-    if (m_rememberLogin)
+    settings.setSessionRestoreBlocked(false);
+    if (m_rememberLogin) {
         persistStoredAuth(token, refreshToken, expiresAt);
-    else
+    } else {
         clearStoredAuth(false);
+        settings.setSessionRestoreBlocked(true);
+    }
 
     const QString displayName = user["display_name"].toString();
     const QString email       = user["email"].toString();
@@ -1632,6 +1697,8 @@ void MainWindow::onPlaylistLoaded(const QJsonObject &playlist)
         return;
 
     const bool fullLoad = playlist["full_load"].toBool(false);
+    if (fullLoad && m_content->tracksList()->takePlaybackFullLoad(id))
+        return;
     const int trackOffset = playlist["tracks"].toObject()["offset"].toInt(0);
     if (!fullLoad && trackOffset > 0) {
         m_content->tracksList()->appendPlaylistPage(playlist);

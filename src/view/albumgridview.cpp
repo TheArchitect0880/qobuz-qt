@@ -33,16 +33,20 @@ constexpr int kCardSidePadding    = 11;
 
 QPixmap squarePixmap(const QPixmap &source, int size)
 {
-    QPixmap out(size, size);
+    QImage out(size, size, QImage::Format_ARGB32_Premultiplied);
     out.fill(QColor("#1a1a1a"));
     if (source.isNull())
-        return out;
-    const QPixmap scaled = source.scaled(size, size, Qt::KeepAspectRatioByExpanding,
-                                         Qt::SmoothTransformation);
+        return QPixmap::fromImage(out);
+    // Work in physical pixels so a DPR-tagged thumbnail reused after source
+    // cache eviction fills the whole card instead of its top-left quadrant.
+    const QImage image = source.toImage();
+    const QImage scaled = image.scaled(size, size, Qt::KeepAspectRatioByExpanding,
+                                       Qt::SmoothTransformation);
     QPainter p(&out);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
-    p.drawPixmap((size - scaled.width()) / 2, (size - scaled.height()) / 2, scaled);
-    return out;
+    p.drawImage((size - scaled.width()) / 2, (size - scaled.height()) / 2, scaled);
+    p.end();
+    return QPixmap::fromImage(out);
 }
 
 QPixmap scaledCoverPixmap(const QPixmap &source, int logicalSize, qreal dpr)
@@ -259,13 +263,15 @@ AlbumGridView::AlbumGridView(QWidget *parent)
 
     connect(&ArtworkCache::instance(), &ArtworkCache::loaded, this,
             [this](const QString &url, const QPixmap &pixmap) {
-        if (m_pendingCovers.remove(url))
+        m_pendingCovers.remove(url);
+        m_failedCovers.remove(url);
+        if (m_coverItems.contains(url))
             applyCoverToGrid(url, pixmap);
     });
     connect(&ArtworkCache::instance(), &ArtworkCache::failed, this,
             [this](const QString &url) {
         if (m_pendingCovers.remove(url))
-            m_failedCovers.insert(url);
+            m_failedCovers.insert(url, QDateTime::currentMSecsSinceEpoch() + 5000);
     });
 }
 
@@ -478,8 +484,13 @@ void AlbumGridView::updateVisibleCovers(bool forceRescale)
         if (!item)
             continue;
         const QString url = item->data(CoverUrlRole).toString();
-        if (url.isEmpty() || m_failedCovers.contains(url))
+        if (url.isEmpty())
             continue;
+        if (m_failedCovers.contains(url)) {
+            if (m_failedCovers.value(url) > QDateTime::currentMSecsSinceEpoch())
+                continue;
+            m_failedCovers.remove(url);
+        }
 
         const QPixmap existing = item->data(CoverPixmapRole).value<QPixmap>();
         const QPixmap source = ArtworkCache::instance().pixmap(url);
@@ -509,9 +520,13 @@ void AlbumGridView::updateVisibleCovers(bool forceRescale)
 void AlbumGridView::queueCoverFetch(const QString &url)
 {
     if (url.isEmpty() || m_pendingCovers.contains(url)
-        || m_failedCovers.contains(url)
         || !ArtworkCache::instance().pixmap(url).isNull())
         return;
+    if (m_failedCovers.contains(url)) {
+        if (m_failedCovers.value(url) > QDateTime::currentMSecsSinceEpoch())
+            return;
+        m_failedCovers.remove(url);
+    }
     m_pendingCovers.insert(url);
     ArtworkCache::instance().request(url);
 }

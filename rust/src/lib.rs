@@ -18,8 +18,9 @@ use api::{is_auth_failure, AuthEvent, Format, QobuzClient};
 use download::{
     album_folder_path, build_audio_profile, build_tag_metadata, cover_art_url, download_artwork,
     download_qobuz_backup_to_file, download_to_file, file_extension, max_disc_number,
-    playlist_folder_path, tag_audio_file, track_output_path, track_title, year_from_date,
-    DownloadSettings, CANCELLED_ERROR,
+    playlist_folder_path, publish_staged, staged_download_path, tag_audio_file,
+    track_output_path, track_title, validate_audio_file, year_from_date,
+    DownloadSettings, TagMetadata, CANCELLED_ERROR,
 };
 use player::{Player, PlayerState};
 use tokio::runtime::Runtime;
@@ -106,6 +107,8 @@ struct BackendInner {
     latest_play_request: std::sync::Arc<AtomicU64>,
     next_transfer_id: AtomicU64,
     download_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    active_login_request: Arc<AtomicU64>,
+    session_epoch: Arc<AtomicU64>,
 }
 
 pub struct Backend(BackendInner);
@@ -116,6 +119,19 @@ fn call_cb(cb: EventCallback, ud: SendPtr, ev: c_int, json: &str) {
     let safe = json.replace('\0', "");
     let cstr = CString::new(safe).unwrap_or_else(|_| CString::new("{}").unwrap());
     unsafe { cb(ud.0, ev, cstr.as_ptr()) };
+}
+
+fn call_cb_leased(
+    epoch: &AtomicU64,
+    lease: u64,
+    cb: EventCallback,
+    ud: SendPtr,
+    ev: c_int,
+    json: &str,
+) {
+    if epoch.load(Ordering::Acquire) == lease {
+        call_cb(cb, ud, ev, json);
+    }
 }
 
 fn err_json(msg: &str) -> String {
@@ -232,10 +248,57 @@ fn fallback_file_url(format: Format) -> api::models::TrackFileUrlDto {
     }
 }
 
+struct StagedDownload {
+    path: std::path::PathBuf,
+    published: bool,
+}
+
+impl StagedDownload {
+    fn new(output: &Path) -> Self {
+        Self {
+            path: staged_download_path(output),
+            published: false,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn publish(&mut self, output: &Path) -> anyhow::Result<()> {
+        publish_staged(&self.path, output)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedDownload {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_download_file(
+    staged: &mut StagedDownload,
+    output: &Path,
+    ext: &str,
+    meta: &TagMetadata,
+    cover: Option<&Path>,
+) -> anyhow::Result<()> {
+    validate_audio_file(staged.path(), ext)?;
+    tag_audio_file(staged.path(), ext, meta, cover)?;
+    validate_audio_file(staged.path(), ext)?;
+    staged.publish(output)
+}
+
 async fn download_audio_with_backup<F>(
     client: Arc<Mutex<QobuzClient>>,
     track_id: i64,
     format: Format,
+    ext: &str,
     direct_url: Option<&str>,
     output: &Path,
     cancel: &Arc<AtomicBool>,
@@ -245,7 +308,10 @@ where
     F: FnMut(u64, Option<u64>),
 {
     let direct_result = match direct_url.map(str::trim).filter(|url| !url.is_empty()) {
-        Some(url) => download_to_file(url, output, Some(cancel), &mut on_progress).await,
+        Some(url) => match download_to_file(url, output, Some(cancel), &mut on_progress).await {
+            Ok(()) => validate_audio_file(output, ext).map_err(Into::into),
+            Err(err) => Err(err),
+        },
         None => Err(anyhow::anyhow!("direct download URL missing")),
     };
     match direct_result {
@@ -254,11 +320,13 @@ where
             if is_cancelled_error(&direct_err) {
                 return Err(direct_err);
             }
+            let _ = tokio::fs::remove_file(output).await;
             eprintln!(
                 "[download] direct download failed after retry for track {track_id}: {direct_err}; trying backup flow"
             );
             let backup = client.lock().await.get_track_url(track_id, format).await?;
-            download_qobuz_backup_to_file(&backup, output, Some(cancel), on_progress).await
+            download_qobuz_backup_to_file(&backup, output, Some(cancel), on_progress).await?;
+            validate_audio_file(output, ext)
         }
     }
 }
@@ -496,6 +564,8 @@ pub unsafe extern "C" fn qobuz_backend_new(
         latest_play_request: std::sync::Arc::new(AtomicU64::new(0)),
         next_transfer_id: AtomicU64::new(1),
         download_cancels: Arc::new(Mutex::new(HashMap::new())),
+        active_login_request: Arc::new(AtomicU64::new(0)),
+        session_epoch: Arc::new(AtomicU64::new(1)),
     })))
 }
 
@@ -508,11 +578,11 @@ pub unsafe extern "C" fn qobuz_backend_free(ptr: *mut Backend) {
 
 // ---------- Auth ----------
 
-#[no_mangle]
-pub unsafe extern "C" fn qobuz_backend_login(
+unsafe fn start_login(
     ptr: *mut Backend,
     email: *const c_char,
     password: *const c_char,
+    request_id: u64,
 ) {
     let inner = &(*ptr).0;
     let email = CStr::from_ptr(email).to_string_lossy().into_owned();
@@ -520,16 +590,26 @@ pub unsafe extern "C" fn qobuz_backend_login(
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
+    let active_login = inner.active_login_request.clone();
+    if request_id != 0 {
+        inner.active_login_request.store(request_id, Ordering::SeqCst);
+    }
 
     spawn(inner, async move {
         let mut client_guard = client.lock().await;
+        let current = || request_id == 0 || active_login.load(Ordering::SeqCst) == request_id;
         let result = client_guard.login(&email, &password).await;
+        if !current() {
+            // A rejected login attempt must not leave a usable session behind.
+            if result.is_ok() {
+                client_guard.clear_auth_state();
+            }
+            return;
+        }
         let (ev, json) = match result {
             Ok(resp) => {
                 let (token, refresh_token, expires_at) = client_guard.auth_state();
-                let user_val = resp
-                    .user
-                    .as_ref()
+                let user_val = resp.user.as_ref()
                     .map(|u| serde_json::to_value(u).unwrap_or_default())
                     .unwrap_or_default();
                 (
@@ -539,14 +619,54 @@ pub unsafe extern "C" fn qobuz_backend_login(
                         "refresh_token": refresh_token.unwrap_or_default(),
                         "expires_at": expires_at.unwrap_or(0),
                         "user": user_val,
+                        "_request_id": request_id,
                     })
                     .to_string(),
                 )
             }
-            Err(e) => (EV_LOGIN_ERR, err_json(&e.to_string())),
+            Err(e) => (
+                EV_LOGIN_ERR,
+                serde_json::json!({
+                    "error": e.to_string(),
+                    "_request_id": request_id,
+                })
+                .to_string(),
+            ),
         };
+        // A cancellation can race the final callback; check again after lock.
+        if !current() {
+            if ev == EV_LOGIN_OK {
+                client_guard.clear_auth_state();
+            }
+            return;
+        }
+        drop(client_guard);
         call_cb(cb, ud, ev, &json);
     });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_login(
+    ptr: *mut Backend,
+    email: *const c_char,
+    password: *const c_char,
+) {
+    start_login(ptr, email, password, 0);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_login_request(
+    ptr: *mut Backend,
+    email: *const c_char,
+    password: *const c_char,
+    request_id: u64,
+) {
+    start_login(ptr, email, password, request_id);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qobuz_backend_cancel_login(ptr: *mut Backend) {
+    (*ptr).0.active_login_request.store(0, Ordering::SeqCst);
 }
 
 #[no_mangle]
@@ -576,7 +696,18 @@ pub unsafe extern "C" fn qobuz_backend_restore_session(
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_logout(ptr: *mut Backend) {
     let inner = &(*ptr).0;
-    inner.client.blocking_lock().clear_auth_state();
+    inner.active_login_request.store(0, Ordering::SeqCst);
+    inner.session_epoch.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut client) = inner.client.try_lock() {
+        client.clear_auth_state();
+    } else {
+        // Never block the GUI behind an in-flight HTTP request. Clear as soon
+        // as that request releases the shared client.
+        let client = inner.client.clone();
+        spawn(inner, async move {
+            client.lock().await.clear_auth_state();
+        });
+    }
 }
 
 #[no_mangle]
@@ -1554,6 +1685,8 @@ pub unsafe extern "C" fn qobuz_backend_get_playlist(
                 let payload = serde_json::json!({
                     "error": e.to_string(),
                     "_request_id": request_id,
+                    "playlist_id": playlist_id,
+                    "offset": offset,
                 });
                 call_cb(cb, ud, EV_PLAYLIST_ERR, &payload.to_string());
             }
@@ -1586,6 +1719,9 @@ pub unsafe extern "C" fn qobuz_backend_get_playlist_all(
                 let payload = serde_json::json!({
                     "error": e.to_string(),
                     "_request_id": request_id,
+                    "playlist_id": playlist_id,
+                    "offset": 0,
+                    "full_load": true,
                 });
                 call_cb(cb, ud, EV_PLAYLIST_ERR, &payload.to_string());
             }
@@ -1596,8 +1732,10 @@ pub unsafe extern "C" fn qobuz_backend_get_playlist_all(
 // ---------- Favorites ----------
 
 #[no_mangle]
-pub unsafe extern "C" fn qobuz_backend_get_fav_tracks(ptr: *mut Backend, offset: u32, limit: u32) {
+pub unsafe extern "C" fn qobuz_backend_get_fav_tracks(ptr: *mut Backend, offset: u32, limit: u32, request_id: u64) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
@@ -1612,9 +1750,12 @@ pub unsafe extern "C" fn qobuz_backend_get_fav_tracks(ptr: *mut Backend, offset:
                         serde_json::json!(all_ids),
                     );
                 }
-                call_cb(cb, ud, EV_FAV_TRACKS_OK, &serde_json::to_string(&value).unwrap_or_default());
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("_request_id".to_string(), serde_json::Value::from(request_id));
+                }
+                call_cb_leased(&epoch, lease, cb, ud, EV_FAV_TRACKS_OK, &serde_json::to_string(&value).unwrap_or_default());
             }
-            Err(e) => call_cb(
+            Err(e) => call_cb_leased(&epoch, lease,
                 cb,
                 ud,
                 EV_FAV_TRACKS_ERR,
@@ -1622,6 +1763,7 @@ pub unsafe extern "C" fn qobuz_backend_get_fav_tracks(ptr: *mut Backend, offset:
                     "error": e.to_string(),
                     "offset": offset,
                     "limit": limit,
+                    "_request_id": request_id,
                 })
                 .to_string(),
             ),
@@ -1630,8 +1772,10 @@ pub unsafe extern "C" fn qobuz_backend_get_fav_tracks(ptr: *mut Backend, offset:
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn qobuz_backend_get_fav_albums(ptr: *mut Backend, offset: u32, limit: u32) {
+pub unsafe extern "C" fn qobuz_backend_get_fav_albums(ptr: *mut Backend, offset: u32, limit: u32, request_id: u64) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
@@ -1648,9 +1792,12 @@ pub unsafe extern "C" fn qobuz_backend_get_fav_albums(ptr: *mut Backend, offset:
                         );
                     }
                 }
-                call_cb(cb, ud, EV_FAV_ALBUMS_OK, &serde_json::to_string(&value).unwrap_or_default());
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("_request_id".to_string(), serde_json::Value::from(request_id));
+                }
+                call_cb_leased(&epoch, lease, cb, ud, EV_FAV_ALBUMS_OK, &serde_json::to_string(&value).unwrap_or_default());
             }
-            Err(e) => call_cb(
+            Err(e) => call_cb_leased(&epoch, lease,
                 cb,
                 ud,
                 EV_FAV_ALBUMS_ERR,
@@ -1658,6 +1805,7 @@ pub unsafe extern "C" fn qobuz_backend_get_fav_albums(ptr: *mut Backend, offset:
                     "error": e.to_string(),
                     "offset": offset,
                     "limit": limit,
+                    "_request_id": request_id,
                 })
                 .to_string(),
             ),
@@ -1666,8 +1814,10 @@ pub unsafe extern "C" fn qobuz_backend_get_fav_albums(ptr: *mut Backend, offset:
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn qobuz_backend_get_fav_artists(ptr: *mut Backend, offset: u32, limit: u32) {
+pub unsafe extern "C" fn qobuz_backend_get_fav_artists(ptr: *mut Backend, offset: u32, limit: u32, request_id: u64) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
@@ -1684,9 +1834,12 @@ pub unsafe extern "C" fn qobuz_backend_get_fav_artists(ptr: *mut Backend, offset
                         );
                     }
                 }
-                call_cb(cb, ud, EV_FAV_ARTISTS_OK, &serde_json::to_string(&value).unwrap_or_default());
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("_request_id".to_string(), serde_json::Value::from(request_id));
+                }
+                call_cb_leased(&epoch, lease, cb, ud, EV_FAV_ARTISTS_OK, &serde_json::to_string(&value).unwrap_or_default());
             }
-            Err(e) => call_cb(
+            Err(e) => call_cb_leased(&epoch, lease,
                 cb,
                 ud,
                 EV_FAV_ARTISTS_ERR,
@@ -1694,6 +1847,7 @@ pub unsafe extern "C" fn qobuz_backend_get_fav_artists(ptr: *mut Backend, offset
                     "error": e.to_string(),
                     "offset": offset,
                     "limit": limit,
+                    "_request_id": request_id,
                 })
                 .to_string(),
             ),
@@ -1709,6 +1863,8 @@ pub unsafe extern "C" fn qobuz_backend_get_user_playlists(
     request_id: u64,
 ) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
@@ -1735,7 +1891,7 @@ pub unsafe extern "C" fn qobuz_backend_get_user_playlists(
             }
             Err(e) => (EV_GENERIC_ERR, err_json(&e.to_string())),
         };
-        call_cb(cb, ud, ev, &json);
+        call_cb_leased(&epoch, lease, cb, ud, ev, &json);
     });
 }
 
@@ -1858,26 +2014,13 @@ pub unsafe extern "C" fn qobuz_backend_cancel_playback_request(
 
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_pause(ptr: *mut Backend) {
-    let inner = &(*ptr).0;
-    inner.player.pause();
-    call_cb(
-        inner.cb,
-        inner.ud,
-        EV_STATE_CHANGED,
-        r#"{"state":"paused"}"#,
-    );
+    // Confirmation is emitted by the decoder once the audio output is paused.
+    (*ptr).0.player.pause();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_resume(ptr: *mut Backend) {
-    let inner = &(*ptr).0;
-    inner.player.resume();
-    call_cb(
-        inner.cb,
-        inner.ud,
-        EV_STATE_CHANGED,
-        r#"{"state":"playing"}"#,
-    );
+    (*ptr).0.player.resume();
 }
 
 #[no_mangle]
@@ -1888,6 +2031,16 @@ pub unsafe extern "C" fn qobuz_backend_stop(ptr: *mut Backend) {
         .status
         .prefetch_generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    inner
+        .player
+        .status
+        .seek_requested
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    inner
+        .player
+        .status
+        .active_request_id
+        .store(0, std::sync::atomic::Ordering::Release);
     inner.player.cancel_prefetched();
     inner.player.stop();
     call_cb(inner.cb, inner.ud, EV_STATE_CHANGED, r#"{"state":"idle"}"#);
@@ -2130,12 +2283,14 @@ pub unsafe extern "C" fn qobuz_backend_prefetch_track(
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_add_fav_track(ptr: *mut Backend, track_id: i64) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
     spawn(inner, async move {
         if let Err(e) = client.lock().await.add_fav_track(track_id).await {
-            call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
+            call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
         }
     });
 }
@@ -2143,12 +2298,14 @@ pub unsafe extern "C" fn qobuz_backend_add_fav_track(ptr: *mut Backend, track_id
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_remove_fav_track(ptr: *mut Backend, track_id: i64) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
     spawn(inner, async move {
         if let Err(e) = client.lock().await.remove_fav_track(track_id).await {
-            call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
+            call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
         }
     });
 }
@@ -2156,13 +2313,15 @@ pub unsafe extern "C" fn qobuz_backend_remove_fav_track(ptr: *mut Backend, track
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_add_fav_album(ptr: *mut Backend, album_id: *const c_char) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let album_id = CStr::from_ptr(album_id).to_string_lossy().into_owned();
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
     spawn(inner, async move {
         if let Err(e) = client.lock().await.add_fav_album(&album_id).await {
-            call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
+            call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
         }
     });
 }
@@ -2173,13 +2332,15 @@ pub unsafe extern "C" fn qobuz_backend_remove_fav_album(
     album_id: *const c_char,
 ) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let album_id = CStr::from_ptr(album_id).to_string_lossy().into_owned();
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
     spawn(inner, async move {
         if let Err(e) = client.lock().await.remove_fav_album(&album_id).await {
-            call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
+            call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
         }
     });
 }
@@ -2187,12 +2348,14 @@ pub unsafe extern "C" fn qobuz_backend_remove_fav_album(
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_add_fav_artist(ptr: *mut Backend, artist_id: i64) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
     spawn(inner, async move {
         if let Err(e) = client.lock().await.add_fav_artist(artist_id).await {
-            call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
+            call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
         }
     });
 }
@@ -2200,12 +2363,14 @@ pub unsafe extern "C" fn qobuz_backend_add_fav_artist(ptr: *mut Backend, artist_
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_remove_fav_artist(ptr: *mut Backend, artist_id: i64) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
     spawn(inner, async move {
         if let Err(e) = client.lock().await.remove_fav_artist(artist_id).await {
-            call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
+            call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
         }
     });
 }
@@ -2217,6 +2382,8 @@ pub const EV_USER_OK: c_int = 23;
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_get_user(ptr: *mut Backend) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
@@ -2226,7 +2393,7 @@ pub unsafe extern "C" fn qobuz_backend_get_user(ptr: *mut Backend) {
             Ok(r) => (EV_USER_OK, serde_json::to_string(&r).unwrap_or_default()),
             Err(e) => (EV_GENERIC_ERR, err_json(&e.to_string())),
         };
-        call_cb(cb, ud, ev, &json);
+        call_cb_leased(&epoch, lease, cb, ud, ev, &json);
     });
 }
 
@@ -2239,19 +2406,21 @@ pub const EV_PLAYLIST_TRACK_ADDED: c_int = 22;
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_create_playlist(ptr: *mut Backend, name: *const c_char) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let name = CStr::from_ptr(name).to_string_lossy().into_owned();
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
     spawn(inner, async move {
         match client.lock().await.create_playlist(&name).await {
-            Ok(p) => call_cb(
+            Ok(p) => call_cb_leased(&epoch, lease,
                 cb,
                 ud,
                 EV_PLAYLIST_CREATED,
                 &serde_json::to_string(&p).unwrap_or_default(),
             ),
-            Err(e) => call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
+            Err(e) => call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
         }
     });
 }
@@ -2263,19 +2432,21 @@ pub unsafe extern "C" fn qobuz_backend_rename_playlist(
     name: *const c_char,
 ) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let name = CStr::from_ptr(name).to_string_lossy().into_owned();
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
     spawn(inner, async move {
         match client.lock().await.update_playlist(playlist_id, &name).await {
-            Ok(()) => call_cb(
+            Ok(()) => call_cb_leased(&epoch, lease,
                 cb,
                 ud,
                 EV_PLAYLIST_UPDATED,
                 &serde_json::json!({"playlist_id": playlist_id, "name": name}).to_string(),
             ),
-            Err(e) => call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
+            Err(e) => call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
         }
     });
 }
@@ -2287,6 +2458,8 @@ pub unsafe extern "C" fn qobuz_backend_duplicate_playlist(
     new_name: *const c_char,
 ) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let new_name = CStr::from_ptr(new_name).to_string_lossy().into_owned();
     let client = inner.client.clone();
     let cb = inner.cb;
@@ -2322,13 +2495,13 @@ pub unsafe extern "C" fn qobuz_backend_duplicate_playlist(
         }
         .await;
         match result {
-            Ok(p) => call_cb(
+            Ok(p) => call_cb_leased(&epoch, lease,
                 cb,
                 ud,
                 EV_PLAYLIST_DUPLICATED,
                 &serde_json::to_string(&p).unwrap_or_default(),
             ),
-            Err(e) => call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
+            Err(e) => call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
         }
     });
 }
@@ -2336,18 +2509,20 @@ pub unsafe extern "C" fn qobuz_backend_duplicate_playlist(
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_delete_playlist(ptr: *mut Backend, playlist_id: i64) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
     spawn(inner, async move {
         match client.lock().await.delete_playlist(playlist_id).await {
-            Ok(()) => call_cb(
+            Ok(()) => call_cb_leased(&epoch, lease,
                 cb,
                 ud,
                 EV_PLAYLIST_DELETED,
                 &serde_json::json!({"playlist_id": playlist_id}).to_string(),
             ),
-            Err(e) => call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
+            Err(e) => call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
         }
     });
 }
@@ -2359,6 +2534,8 @@ pub unsafe extern "C" fn qobuz_backend_add_track_to_playlist(
     track_id: i64,
 ) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
@@ -2369,13 +2546,13 @@ pub unsafe extern "C" fn qobuz_backend_add_track_to_playlist(
             .add_track_to_playlist(playlist_id, track_id)
             .await
         {
-            Ok(()) => call_cb(
+            Ok(()) => call_cb_leased(&epoch, lease,
                 cb,
                 ud,
                 EV_PLAYLIST_TRACK_ADDED,
                 &serde_json::json!({"playlist_id": playlist_id}).to_string(),
             ),
-            Err(e) => call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
+            Err(e) => call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
         }
     });
 }
@@ -2387,6 +2564,8 @@ pub unsafe extern "C" fn qobuz_backend_delete_track_from_playlist(
     playlist_track_id: i64,
 ) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
@@ -2397,7 +2576,7 @@ pub unsafe extern "C" fn qobuz_backend_delete_track_from_playlist(
             .delete_track_from_playlist(playlist_id, playlist_track_id)
             .await
         {
-            call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
+            call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
         }
     });
 }
@@ -2405,18 +2584,20 @@ pub unsafe extern "C" fn qobuz_backend_delete_track_from_playlist(
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_subscribe_playlist(ptr: *mut Backend, playlist_id: i64) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
     spawn(inner, async move {
         match client.lock().await.subscribe_playlist(playlist_id).await {
-            Ok(()) => call_cb(
+            Ok(()) => call_cb_leased(&epoch, lease,
                 cb,
                 ud,
                 EV_PLAYLIST_SUBSCRIBED,
                 &serde_json::json!({"playlist_id": playlist_id}).to_string(),
             ),
-            Err(e) => call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
+            Err(e) => call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
         }
     });
 }
@@ -2424,18 +2605,20 @@ pub unsafe extern "C" fn qobuz_backend_subscribe_playlist(ptr: *mut Backend, pla
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_unsubscribe_playlist(ptr: *mut Backend, playlist_id: i64) {
     let inner = &(*ptr).0;
+    let epoch = inner.session_epoch.clone();
+    let lease = epoch.load(Ordering::SeqCst);
     let client = inner.client.clone();
     let cb = inner.cb;
     let ud = inner.ud;
     spawn(inner, async move {
         match client.lock().await.unsubscribe_playlist(playlist_id).await {
-            Ok(()) => call_cb(
+            Ok(()) => call_cb_leased(&epoch, lease,
                 cb,
                 ud,
                 EV_PLAYLIST_UNSUBSCRIBED,
                 &serde_json::json!({"playlist_id": playlist_id}).to_string(),
             ),
-            Err(e) => call_cb(cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
+            Err(e) => call_cb_leased(&epoch, lease, cb, ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
         }
     });
 }
@@ -2485,6 +2668,7 @@ fn start_track_download(
                 None,
                 Some(&audio),
             );
+            let mut staged = StagedDownload::new(&out_path);
             emit_download_started(
                 cb,
                 ud,
@@ -2514,8 +2698,9 @@ fn start_track_download(
                 client.clone(),
                 track_id,
                 format,
+                &ext,
                 download.url.as_deref(),
-                &out_path,
+                staged.path(),
                 &cancel,
                 |downloaded, total| {
                     emit_download_progress(
@@ -2569,7 +2754,8 @@ fn start_track_download(
                 None,
                 lyrics.as_deref(),
             );
-            tag_audio_file(
+            finalize_download_file(
+                &mut staged,
                 &out_path,
                 &ext,
                 &tag_meta,
@@ -2643,6 +2829,7 @@ fn start_album_download(
             }
             let original_total_tracks = tracks.len();
             let fallback_disc_total = max_disc_number(&tracks);
+            let preview_track_id = tracks.first().map(|track| track.id).unwrap_or_default();
             if let Some(ids) = only_track_ids.as_ref() {
                 tracks.retain(|track| ids.contains(&track.id));
             }
@@ -2664,7 +2851,7 @@ fn start_album_download(
             let preview = client
                 .lock()
                 .await
-                .get_track_download_url(tracks[0].id, format)
+                .get_track_download_url(preview_track_id, format)
                 .await
                 .unwrap_or_else(|_| fallback_file_url(format));
             let audio = build_audio_profile(&preview, Some(&album), format);
@@ -2739,13 +2926,15 @@ fn start_album_download(
                         None,
                         None,
                     );
+                    let mut staged = StagedDownload::new(&out_path);
 
                     download_audio_with_backup(
                         client.clone(),
                         metadata_track.id,
                         format,
+                        &ext,
                         download.url.as_deref(),
-                        &out_path,
+                        staged.path(),
                         &cancel,
                         |downloaded, total| {
                             emit_download_progress(
@@ -2786,7 +2975,8 @@ fn start_album_download(
                         None,
                         lyrics.as_deref(),
                     );
-                    tag_audio_file(
+                    finalize_download_file(
+                        &mut staged,
                         &out_path,
                         &ext,
                         &tag_meta,
@@ -2976,6 +3166,7 @@ fn start_playlist_download(
                         playlist_position,
                         None,
                     );
+                    let mut staged = StagedDownload::new(&out_path);
                     let cover_path = if settings.embed_artwork {
                         prepare_cover_art(
                             cover_art_url(metadata_track.album.as_ref()),
@@ -2988,12 +3179,14 @@ fn start_playlist_download(
                         None
                     };
 
+                    let file_result: anyhow::Result<()> = async {
                     download_audio_with_backup(
                         client.clone(),
                         metadata_track.id,
                         format,
+                        &ext,
                         download.url.as_deref(),
-                        &out_path,
+                        staged.path(),
                         &cancel,
                         |downloaded, total| {
                             emit_download_progress(
@@ -3040,13 +3233,18 @@ fn start_playlist_download(
                         playlist_position,
                         lyrics.as_deref(),
                     );
-                    tag_audio_file(
+                    finalize_download_file(
+                        &mut staged,
                         &out_path,
                         &ext,
                         &tag_meta,
                         if settings.embed_artwork { cover_path.as_deref() } else { None },
                     )?;
+                    Ok(())
+                    }
+                    .await;
                     cleanup_temporary_cover_art(cover_path, false).await;
+                    file_result?;
                     Ok::<(), anyhow::Error>(())
                 }
                 .await;

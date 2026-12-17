@@ -53,6 +53,13 @@ int main(int argc, char **argv)
     check(LyricsParser::activeLine(synced.lines, 9000) == -1,
           "blank clear marker removes active line highlighting");
 
+    const LyricsParser::Parsed bracketText = LyricsParser::parse(
+        QStringLiteral("[00:05.00][Chorus] Hello"));
+    check(bracketText.synced && bracketText.lines.size() == 1
+              && bracketText.lines.first().timeMs == 5000
+              && bracketText.lines.first().text == QStringLiteral("[Chorus] Hello"),
+          "non-timestamp brackets remain lyric text after a valid timestamp");
+
     const LyricsParser::Parsed plain = LyricsParser::parse(
         QStringLiteral("\nVerse one\n\nVerse two\n"));
     check(!plain.synced, "plain lyrics are not marked as synced");

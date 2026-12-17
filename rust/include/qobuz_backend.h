@@ -81,6 +81,8 @@ void                qobuz_backend_free(QobuzBackendOpaque *backend);
 
 // Auth
 void qobuz_backend_login(QobuzBackendOpaque *backend, const char *email, const char *password);
+void qobuz_backend_login_request(QobuzBackendOpaque *backend, const char *email, const char *password, uint64_t request_id);
+void qobuz_backend_cancel_login(QobuzBackendOpaque *backend);
 void qobuz_backend_set_token(QobuzBackendOpaque *backend, const char *token);
 void qobuz_backend_restore_session(QobuzBackendOpaque *backend, const char *token, const char *refresh_token, uint64_t expires_at);
 void qobuz_backend_logout(QobuzBackendOpaque *backend);
@@ -104,9 +106,9 @@ void qobuz_backend_get_playlist(QobuzBackendOpaque *backend, int64_t playlist_id
 void qobuz_backend_get_playlist_all(QobuzBackendOpaque *backend, int64_t playlist_id, uint64_t request_id);
 
 // Favorites
-void qobuz_backend_get_fav_tracks(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit);
-void qobuz_backend_get_fav_albums(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit);
-void qobuz_backend_get_fav_artists(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit);
+void qobuz_backend_get_fav_tracks(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit, uint64_t request_id);
+void qobuz_backend_get_fav_albums(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit, uint64_t request_id);
+void qobuz_backend_get_fav_artists(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit, uint64_t request_id);
 void qobuz_backend_get_user_playlists(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit, uint64_t request_id);
 
 // Playback
