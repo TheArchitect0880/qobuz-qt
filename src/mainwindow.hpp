@@ -98,6 +98,9 @@ private:
     QTimer *m_queueSaveTimer = nullptr;
     QTimer *m_queuePositionTimer = nullptr;
     quint64 m_restoredPositionMs = 0;
+    qint64 m_lastPositionCheckpoint = -1;
+    qint64 m_lastPositionCheckpointUser = -1;
+    quint64 m_lastPositionCheckpointUid = 0;
     bool m_suppressQueueSaves = false;
     bool m_queueStateRestored = false;
 
@@ -164,6 +167,7 @@ private:
     void restoreQueueState();
     void scheduleQueueSave();
     void saveQueueState();
+    void saveQueuePosition();
     void openLoginDialog(const QString &message = QString());
     void signOut();
     void handleAuthRefreshSuccess(const QString &token, const QString &refreshToken, qint64 expiresAt);

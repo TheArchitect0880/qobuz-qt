@@ -107,7 +107,8 @@ public:
     void retryDownload(const QString &kind, const QString &id,
                        const QJsonArray &trackIds,
                        const QJsonArray &playlistTrackIds,
-                       int formatId = 7);
+                       int formatId = 7,
+                       quint64 sourceTransferId = 0);
     void cancelDownload(quint64 transferId);
     void cancelAllDownloads();
 

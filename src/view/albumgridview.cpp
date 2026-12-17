@@ -21,7 +21,6 @@ namespace
 constexpr int AlbumIdRole      = Qt::UserRole + 10;
 constexpr int SubtitleRole     = Qt::UserRole + 11;
 constexpr int CoverUrlRole     = Qt::UserRole + 12;
-constexpr int CoverPixmapRole  = Qt::UserRole + 13;
 constexpr int AlbumJsonRole    = Qt::UserRole + 14;
 constexpr int QualityRole      = Qt::UserRole + 15;
 constexpr int ExplicitRole     = Qt::UserRole + 16;
@@ -30,34 +29,6 @@ constexpr int kPreferredCardWidth = 184;
 constexpr int kMaxCardWidth       = 240;
 constexpr int kCardHeightExtra    = 70;
 constexpr int kCardSidePadding    = 11;
-
-QPixmap squarePixmap(const QPixmap &source, int size)
-{
-    QImage out(size, size, QImage::Format_ARGB32_Premultiplied);
-    out.fill(QColor("#1a1a1a"));
-    if (source.isNull())
-        return QPixmap::fromImage(out);
-    // Work in physical pixels so a DPR-tagged thumbnail reused after source
-    // cache eviction fills the whole card instead of its top-left quadrant.
-    const QImage image = source.toImage();
-    const QImage scaled = image.scaled(size, size, Qt::KeepAspectRatioByExpanding,
-                                       Qt::SmoothTransformation);
-    QPainter p(&out);
-    p.setRenderHint(QPainter::SmoothPixmapTransform);
-    p.drawImage((size - scaled.width()) / 2, (size - scaled.height()) / 2, scaled);
-    p.end();
-    return QPixmap::fromImage(out);
-}
-
-QPixmap scaledCoverPixmap(const QPixmap &source, int logicalSize, qreal dpr)
-{
-    if (source.isNull() || logicalSize <= 0)
-        return {};
-    const int physicalSize = qMax(1, qRound(logicalSize * qMax<qreal>(1.0, dpr)));
-    QPixmap out = squarePixmap(source, physicalSize);
-    out.setDevicePixelRatio(qMax<qreal>(1.0, dpr));
-    return out;
-}
 
 class AlbumCardDelegate : public QStyledItemDelegate
 {
@@ -102,7 +73,11 @@ public:
         clip.addRoundedRect(cover, 4, 4);
         p->setClipPath(clip);
         p->fillRect(cover, QColor("#1a1a1a"));
-        const QPixmap pixmap = index.data(CoverPixmapRole).value<QPixmap>();
+        const QString coverUrl = index.data(CoverUrlRole).toString();
+        const qreal dpr = option.widget
+            ? qMax<qreal>(1.0, option.widget->devicePixelRatioF()) : 1.0;
+        const QPixmap pixmap = ArtworkCache::instance().thumbnail(
+            coverUrl, cover.width(), dpr);
         if (!pixmap.isNull()) {
             p->drawPixmap(cover, pixmap);
         } else {
@@ -261,16 +236,20 @@ AlbumGridView::AlbumGridView(QWidget *parent)
             emit albumContextMenuRequested(id, viewport()->mapToGlobal(pos));
     });
 
-    connect(&ArtworkCache::instance(), &ArtworkCache::loaded, this,
-            [this](const QString &url, const QPixmap &pixmap) {
-        m_pendingCovers.remove(url);
-        m_failedCovers.remove(url);
-        if (m_coverItems.contains(url))
-            applyCoverToGrid(url, pixmap);
+    connect(&ArtworkCache::instance(), &ArtworkCache::thumbnailLoaded, this,
+            [this](const QString &url, int logicalSize, qreal dpr,
+                   const QPixmap &) {
+        const qreal currentDpr = qMax<qreal>(1.0, devicePixelRatioF());
+        if (logicalSize != m_coverSize || !qFuzzyCompare(dpr, currentDpr))
+            return;
+        if (m_coverItems.contains(url)) {
+            m_failedCovers.remove(url);
+            viewport()->update();
+        }
     });
     connect(&ArtworkCache::instance(), &ArtworkCache::failed, this,
             [this](const QString &url) {
-        if (m_pendingCovers.remove(url))
+        if (m_coverItems.contains(url))
             m_failedCovers.insert(url, QDateTime::currentMSecsSinceEpoch() + 5000);
     });
 }
@@ -468,16 +447,10 @@ void AlbumGridView::updateVisibleCovers(bool forceRescale)
     const int end = qMin(count() - 1, (endRow + 1) * columns - 1);
 
     const qreal dpr = qMax<qreal>(1.0, devicePixelRatioF());
-    const int targetSide = qMax(1, qRound(m_coverSize * dpr));
-    const auto isCurrentSize = [targetSide, dpr](const QPixmap &pixmap) {
-        return !pixmap.isNull()
-            && pixmap.width() == targetSide
-            && pixmap.height() == targetSide
-            && qFuzzyCompare(pixmap.devicePixelRatio(), dpr);
-    };
     const bool deferRescale = !forceRescale
         && m_coverResizeTimer && m_coverResizeTimer->isActive();
-    bool changed = false;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    ArtworkCache &artwork = ArtworkCache::instance();
 
     for (int i = start; i <= end; ++i) {
         QListWidgetItem *item = this->item(i);
@@ -487,65 +460,22 @@ void AlbumGridView::updateVisibleCovers(bool forceRescale)
         if (url.isEmpty())
             continue;
         if (m_failedCovers.contains(url)) {
-            if (m_failedCovers.value(url) > QDateTime::currentMSecsSinceEpoch())
+            if (m_failedCovers.value(url) > now)
                 continue;
             m_failedCovers.remove(url);
         }
 
-        const QPixmap existing = item->data(CoverPixmapRole).value<QPixmap>();
-        const QPixmap source = ArtworkCache::instance().pixmap(url);
-        if (!source.isNull()) {
-            if (deferRescale || isCurrentSize(existing))
-                continue;
-            item->setData(CoverPixmapRole,
-                          scaledCoverPixmap(source, m_coverSize, dpr));
-            changed = true;
-        } else if (!existing.isNull()) {
-            // The source may have been evicted from the memory cache. Reuse the
-            // cover already on the card rather than refetching it on scroll.
-            if (deferRescale || isCurrentSize(existing))
-                continue;
-            item->setData(CoverPixmapRole,
-                          scaledCoverPixmap(existing, m_coverSize, dpr));
-            changed = true;
-        } else if (!m_pendingCovers.contains(url)) {
-            queueCoverFetch(url);
+        if (deferRescale) {
+            // Wait for the resize to settle before producing new thumbnail
+            // sizes; still start the network fetch for missing sources.
+            if (!artwork.hasSource(url))
+                artwork.request(url);
+            continue;
         }
+        if (!artwork.thumbnail(url, m_coverSize, dpr).isNull())
+            continue;
+        artwork.requestThumbnail(url, m_coverSize, dpr);
     }
-
-    if (changed)
-        viewport()->update();
-}
-
-void AlbumGridView::queueCoverFetch(const QString &url)
-{
-    if (url.isEmpty() || m_pendingCovers.contains(url)
-        || !ArtworkCache::instance().pixmap(url).isNull())
-        return;
-    if (m_failedCovers.contains(url)) {
-        if (m_failedCovers.value(url) > QDateTime::currentMSecsSinceEpoch())
-            return;
-        m_failedCovers.remove(url);
-    }
-    m_pendingCovers.insert(url);
-    ArtworkCache::instance().request(url);
-}
-
-void AlbumGridView::applyCoverToGrid(const QString &url, const QPixmap &pixmap)
-{
-    if (pixmap.isNull())
-        return;
-    const auto it = m_coverItems.constFind(url);
-    if (it == m_coverItems.constEnd() || it->isEmpty())
-        return;
-
-    const QPixmap scaled = scaledCoverPixmap(
-        pixmap, m_coverSize, devicePixelRatioF());
-    for (QListWidgetItem *item : *it) {
-        if (item)
-            item->setData(CoverPixmapRole, scaled);
-    }
-    viewport()->update();
 }
 
 void AlbumGridView::refreshCoverPixmaps()

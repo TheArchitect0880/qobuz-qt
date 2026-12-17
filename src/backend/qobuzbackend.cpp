@@ -41,8 +41,8 @@ QobuzBackend::QobuzBackend(QObject *parent)
 
     m_positionTimer = new QTimer(this);
     m_positionTimer->setInterval(50);
+    m_positionTimer->setTimerType(Qt::CoarseTimer);
     connect(m_positionTimer, &QTimer::timeout, this, &QobuzBackend::onPositionTick);
-    m_positionTimer->start();
 }
 
 QobuzBackend::~QobuzBackend()
@@ -462,7 +462,8 @@ void QobuzBackend::downloadPlaylist(qint64 playlistId, int formatId)
 void QobuzBackend::retryDownload(const QString &kind, const QString &id,
                                  const QJsonArray &trackIds,
                                  const QJsonArray &playlistTrackIds,
-                                 int formatId)
+                                 int formatId,
+                                 quint64 sourceTransferId)
 {
     const QByteArray idsJson = QJsonDocument(trackIds).toJson(QJsonDocument::Compact);
     const QByteArray playlistIdsJson =
@@ -475,7 +476,8 @@ void QobuzBackend::retryDownload(const QString &kind, const QString &id,
         formatId,
         idsJson.constData(),
         playlistIdsJson.constData(),
-        settingsJson.constData());
+        settingsJson.constData(),
+        sourceTransferId);
 }
 
 void QobuzBackend::cancelDownload(quint64 transferId)
@@ -523,11 +525,21 @@ void QobuzBackend::setVolume(int volume)
 void QobuzBackend::seek(quint64 positionSecs)
 {
     qobuz_backend_seek(m_backend, positionSecs);
+    if (m_positionTimer && !m_positionTimer->isActive() && state() == 2) {
+        QTimer::singleShot(80, this, [this] {
+            emit positionChanged(position(), duration());
+        });
+    }
 }
 
 void QobuzBackend::seekMs(quint64 positionMs)
 {
     qobuz_backend_seek_ms(m_backend, positionMs);
+    if (m_positionTimer && !m_positionTimer->isActive() && state() == 2) {
+        QTimer::singleShot(80, this, [this] {
+            emit positionChanged(position(), duration());
+        });
+    }
 }
 
 quint64 QobuzBackend::position() const { return qobuz_backend_get_position(m_backend); }
@@ -540,6 +552,11 @@ int     QobuzBackend::state()    const { return qobuz_backend_get_state(m_backen
 
 void QobuzBackend::onPositionTick()
 {
+    if (state() == 0) {
+        if (m_positionTimer)
+            m_positionTimer->stop();
+        return;
+    }
     emit positionChanged(position(), duration());
 }
 
@@ -767,9 +784,19 @@ void QobuzBackend::onEvent(int eventType, const QString &json)
             obj["error"].toString(),
             static_cast<quint64>(obj["_request_id"].toDouble()));
         break;
-    case EV_STATE_CHANGED:
-        emit stateChanged(obj["state"].toString());
+    case EV_STATE_CHANGED: {
+        const QString state = obj["state"].toString();
+        if (state == QStringLiteral("playing")) {
+            if (m_positionTimer && !m_positionTimer->isActive()) {
+                m_positionTimer->start();
+                emit positionChanged(position(), duration());
+            }
+        } else if (m_positionTimer) {
+            m_positionTimer->stop();
+        }
+        emit stateChanged(state);
         break;
+    }
     case EV_PLAYBACK_STARTED:
         emit playbackStarted(
             static_cast<quint64>(obj["request_id"].toDouble()),

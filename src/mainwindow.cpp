@@ -64,7 +64,7 @@ MainWindow::MainWindow(QobuzBackend *backend, QWidget *parent)
     connect(m_queuePositionTimer, &QTimer::timeout, this, [this] {
         if (m_signedIn && m_queue->totalSize() > 0
             && m_backend->state() != 0) {
-            scheduleQueueSave();
+            saveQueuePosition();
         }
     });
     m_queuePositionTimer->start();
@@ -878,7 +878,10 @@ void MainWindow::connectToolbarSignals()
         const int formatId = info["format_id"].toInt() > 0
             ? info["format_id"].toInt()
             : AppSettings::instance().downloadFormat();
-        m_backend->retryDownload(kind, id, trackIds, playlistTrackIds, formatId);
+        const quint64 sourceTransferId = static_cast<quint64>(
+            info["source_transfer_id"].toDouble());
+        m_backend->retryDownload(kind, id, trackIds, playlistTrackIds, formatId,
+                                 sourceTransferId);
         const int retryCount = kind == QLatin1String("playlist")
                 && !playlistTrackIds.isEmpty()
             ? playlistTrackIds.size() : trackIds.size();
@@ -1080,7 +1083,7 @@ void MainWindow::restoreQueueState()
         settings.clearPlaybackQueueState();
         return;
     }
-    const quint64 savedPosition = static_cast<quint64>(
+    quint64 savedPosition = static_cast<quint64>(
         qMax<qint64>(0, static_cast<qint64>(state["position_ms"].toDouble())));
     state.remove(QStringLiteral("position_ms"));
     state.remove(QStringLiteral("user_id"));
@@ -1094,13 +1097,31 @@ void MainWindow::restoreQueueState()
     }
     if (m_queue->hasCurrent()) {
         const QJsonObject current = m_queue->current();
+        const quint64 currentUid = m_queue->currentEntryUid();
+        const QByteArray checkpointRaw = settings.playbackQueuePosition();
+        if (!checkpointRaw.isEmpty()) {
+            const QJsonDocument checkpointDoc = QJsonDocument::fromJson(checkpointRaw);
+            if (checkpointDoc.isObject()) {
+                const QJsonObject checkpoint = checkpointDoc.object();
+                const qint64 checkpointUser =
+                    static_cast<qint64>(checkpoint["user_id"].toDouble());
+                const quint64 checkpointUid = static_cast<quint64>(
+                    checkpoint["entry_uid"].toDouble());
+                const quint64 checkpointPosition = static_cast<quint64>(
+                    qMax<qint64>(0, static_cast<qint64>(
+                        checkpoint["position_ms"].toDouble())));
+                if ((checkpointUser <= 0 || checkpointUser == currentUser)
+                    && checkpointUid == currentUid) {
+                    savedPosition = checkpointPosition;
+                }
+            }
+        }
         m_toolBar->setCurrentTrack(current);
         m_contextView->setRestoredTrack(current);
         m_restoredPositionMs = savedPosition;
         onTrackChanged(current);
         if (savedPosition > 0) {
-            m_playbackController->restorePosition(
-                m_queue->currentEntryUid(), savedPosition);
+            m_playbackController->restorePosition(currentUid, savedPosition);
         }
     }
     statusBar()->showMessage(tr("Queue restored — press Play to resume"), 6000);
@@ -1133,6 +1154,39 @@ void MainWindow::saveQueueState()
     state["user_id"] = settings.userId();
     const QByteArray raw = QJsonDocument(state).toJson(QJsonDocument::Compact);
     settings.setPlaybackQueueState(qCompress(raw, 6));
+    settings.clearPlaybackQueuePosition();
+    m_lastPositionCheckpoint = -1;
+    m_lastPositionCheckpointUid = 0;
+    m_lastPositionCheckpointUser = -1;
+}
+
+void MainWindow::saveQueuePosition()
+{
+    if (m_suppressQueueSaves)
+        return;
+    AppSettings &settings = AppSettings::instance();
+    if (!m_signedIn || m_queue->totalSize() == 0 || m_backend->state() == 0)
+        return;
+    quint64 position = m_backend->positionMs();
+    if (m_playbackController->pendingRestoreSeekMs() > 0)
+        position = m_playbackController->pendingRestoreSeekMs();
+    const qint64 pos = static_cast<qint64>(position);
+    const qint64 user = settings.userId();
+    const quint64 uid = m_queue->currentEntryUid();
+    if (pos == m_lastPositionCheckpoint
+        && user == m_lastPositionCheckpointUser
+        && uid == m_lastPositionCheckpointUid)
+        return;
+    const QJsonObject checkpoint{
+        {QStringLiteral("user_id"), user},
+        {QStringLiteral("position_ms"), pos},
+        {QStringLiteral("entry_uid"), static_cast<qint64>(uid)},
+    };
+    settings.setPlaybackQueuePosition(
+        QJsonDocument(checkpoint).toJson(QJsonDocument::Compact));
+    m_lastPositionCheckpoint = pos;
+    m_lastPositionCheckpointUser = user;
+    m_lastPositionCheckpointUid = uid;
 }
 
 void MainWindow::handleAuthRefreshSuccess(const QString &token,

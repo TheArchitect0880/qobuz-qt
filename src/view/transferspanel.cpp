@@ -176,6 +176,7 @@ void TransfersPanel::onContextMenuRequested(const QPoint &pos)
                 {"track_ids", failedIds},
                 {"playlist_track_ids", failedPlaylistIds},
                 {"format_id", info["format_id"].toInt(7)},
+                {"source_transfer_id", static_cast<qint64>(transferId)},
             };
             connect(retry, &QAction::triggered, this, [this, request] {
                 emit retryFailedRequested(request);

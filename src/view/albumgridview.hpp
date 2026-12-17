@@ -44,7 +44,6 @@ private:
     QTimer *m_coverResizeTimer = nullptr;
     QTimer *m_coverScanTimer = nullptr;
     QHash<QString, QVector<QListWidgetItem *>> m_coverItems;
-    QSet<QString> m_pendingCovers;
     QHash<QString, qint64> m_failedCovers;
     int m_coverSize = 162;
     int m_gridColumns = 1;
@@ -57,8 +56,6 @@ private:
     void updateGridForCurrentWidth();
     void scheduleVisibleCoverUpdate();
     void updateVisibleCovers(bool forceRescale = false);
-    void queueCoverFetch(const QString &url);
-    void applyCoverToGrid(const QString &url, const QPixmap &pixmap);
     void refreshCoverPixmaps();
     void finishResize();
     void captureResizeAnchor();

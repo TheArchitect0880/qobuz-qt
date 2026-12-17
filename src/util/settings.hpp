@@ -132,6 +132,24 @@ public:
     void clearPlaybackQueueState()
     {
         m_settings.remove("playback/queue_state");
+        m_settings.remove("playback/queue_position");
+    }
+    // Small periodic checkpoint for the active entry, stored separately so
+    // routine position saves do not recompress the whole queue.
+    QByteArray playbackQueuePosition() const
+    {
+        return m_settings.value("playback/queue_position").toByteArray();
+    }
+    void setPlaybackQueuePosition(const QByteArray &state)
+    {
+        if (state.isEmpty())
+            m_settings.remove("playback/queue_position");
+        else
+            m_settings.setValue("playback/queue_position", state);
+    }
+    void clearPlaybackQueuePosition()
+    {
+        m_settings.remove("playback/queue_position");
     }
 
     // --- Last.fm ---

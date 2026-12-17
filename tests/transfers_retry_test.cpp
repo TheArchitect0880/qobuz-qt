@@ -151,6 +151,8 @@ int main(int argc, char **argv)
           "retry request contains only the failed track id");
     check(retryRequest.contains(QStringLiteral("playlist_track_ids")),
           "retry request carries playlist occurrence ids");
+    check(retryRequest["source_transfer_id"].toInteger() == 42,
+          "retry request identifies the originating failed transfer");
 
     // A failed single-track transfer also exposes one failed item and retry.
     panel.onTransferStarted(QJsonObject{

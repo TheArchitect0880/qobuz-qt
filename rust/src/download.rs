@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aes::Aes128;
 use anyhow::{Context, Result};
@@ -13,7 +13,7 @@ use id3::{frame::{Comment, ExtendedText, Lyrics as Id3Lyrics, Picture, PictureTy
 use metaflac::block::PictureType as FlacPictureType;
 use serde::{Deserialize, Serialize};
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use symphonia::core::{
     codecs::DecoderOptions, formats::FormatOptions, io::MediaSourceStream,
     meta::MetadataOptions, probe::Hint,
@@ -24,6 +24,8 @@ use crate::api::{AlbumDto, Format, GenreDto, TrackDto, TrackFileUrlDto};
 const DEFAULT_FOLDER_FORMAT: &str = "{albumartist} - {title} ({year}) [{container}] [{bit_depth}B-{sampling_rate}kHz]";
 const DEFAULT_TRACK_FORMAT: &str = "{tracknumber:02}. {artist} - {title}{explicit}";
 pub const CANCELLED_ERROR: &str = "download cancelled";
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(125);
+const WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -726,8 +728,13 @@ where
 
     let tmp_path = temp_download_path(output);
     let transfer = async {
-        let mut file = fs::File::create(&tmp_path).await?;
+        let mut file = BufWriter::with_capacity(
+            WRITE_BUFFER_BYTES,
+            fs::File::create(&tmp_path).await?,
+        );
         let mut downloaded = 0u64;
+        let mut reported = None;
+        let mut last_report = Instant::now() - PROGRESS_INTERVAL;
         loop {
             let chunk = cancellable(response.chunk(), cancel)
                 .await?
@@ -740,7 +747,14 @@ where
             }
             file.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
-            on_progress(downloaded, total);
+            let now = Instant::now();
+            if now.duration_since(last_report) >= PROGRESS_INTERVAL
+                || total.is_some_and(|expected| downloaded >= expected)
+            {
+                on_progress(downloaded, total);
+                reported = Some(downloaded);
+                last_report = now;
+            }
         }
         if is_cancelled(cancel) {
             anyhow::bail!(CANCELLED_ERROR);
@@ -751,6 +765,9 @@ where
                     "unexpected EOF: downloaded {downloaded} of {expected} bytes"
                 );
             }
+        }
+        if reported != Some(downloaded) {
+            on_progress(downloaded, total);
         }
         file.flush().await?;
         Ok::<(), anyhow::Error>(())
@@ -804,7 +821,10 @@ where
     let tmp_path = temp_download_path(output);
 
     let transfer = async {
-        let mut file = fs::File::create(&tmp_path).await?;
+        let mut file = BufWriter::with_capacity(
+            WRITE_BUFFER_BYTES,
+            fs::File::create(&tmp_path).await?,
+        );
         let mut downloaded = 0u64;
 
         if is_cancelled(cancel) {
@@ -816,6 +836,7 @@ where
         file.write_all(&init_data).await?;
         downloaded += init_data.len() as u64;
         on_progress(downloaded, None);
+        let mut last_report = Instant::now();
 
         for segment in 1..=n_segments {
             if is_cancelled(cancel) {
@@ -827,7 +848,13 @@ where
             let frames = decrypt_and_extract_frames(&mut data, key.as_ref())?;
             file.write_all(&frames).await?;
             downloaded += frames.len() as u64;
-            on_progress(downloaded, None);
+            let now = Instant::now();
+            if segment == n_segments
+                || now.duration_since(last_report) >= PROGRESS_INTERVAL
+            {
+                on_progress(downloaded, None);
+                last_report = now;
+            }
         }
 
         file.flush().await?;
@@ -847,11 +874,15 @@ where
     Ok(())
 }
 
-pub async fn download_artwork(url: &str, folder: &Path) -> Result<Option<PathBuf>> {
+pub async fn download_artwork(
+    url: &str,
+    folder: &Path,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Option<PathBuf>> {
     let output = folder.join("cover.jpg");
     // Always fetch the requested album's cover. Reusing an existing cover.jpg
     // embeds the wrong album art for flat single-track download folders.
-    download_to_file(url, &output, None, |_, _| {}).await?;
+    download_to_file(url, &output, cancel, |_, _| {}).await?;
     Ok(Some(output))
 }
 
@@ -867,31 +898,50 @@ async fn download_segment(url: &str, cancel: Option<&Arc<AtomicBool>>) -> Result
         }
 
         match cancellable(client.get(url).send(), cancel).await? {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 let status = resp.status();
                 if !status.is_success() {
                     last_error = format!("HTTP {status}");
                     continue;
                 }
                 let expected = resp.content_length();
-                match cancellable(resp.bytes(), cancel).await? {
-                    Ok(bytes) => {
-                        if is_cancelled(cancel) {
-                            anyhow::bail!(CANCELLED_ERROR);
-                        }
-                        if let Some(expected) = expected {
-                            if bytes.len() as u64 != expected {
-                                last_error = format!(
-                                    "unexpected EOF: downloaded {} of {expected} bytes",
-                                    bytes.len()
-                                );
-                                continue;
+                let capacity = expected
+                    .unwrap_or(0)
+                    .min(16 * 1024 * 1024) as usize;
+                let mut bytes = Vec::with_capacity(capacity);
+                let mut body_error = None;
+                loop {
+                    match cancellable(resp.chunk(), cancel).await? {
+                        Ok(Some(chunk)) => {
+                            if is_cancelled(cancel) {
+                                anyhow::bail!(CANCELLED_ERROR);
                             }
+                            bytes.extend_from_slice(&chunk);
                         }
-                        return Ok(bytes.to_vec());
+                        Ok(None) => break,
+                        Err(err) => {
+                            body_error = Some(err.without_url().to_string());
+                            break;
+                        }
                     }
-                    Err(err) => last_error = err.without_url().to_string(),
                 }
+                if let Some(err) = body_error {
+                    last_error = err;
+                    continue;
+                }
+                if is_cancelled(cancel) {
+                    anyhow::bail!(CANCELLED_ERROR);
+                }
+                if let Some(expected) = expected {
+                    if bytes.len() as u64 != expected {
+                        last_error = format!(
+                            "unexpected EOF: downloaded {} of {expected} bytes",
+                            bytes.len()
+                        );
+                        continue;
+                    }
+                }
+                return Ok(bytes);
             }
             Err(err) => last_error = err.without_url().to_string(),
         }

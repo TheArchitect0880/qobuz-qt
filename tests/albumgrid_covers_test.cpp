@@ -1,4 +1,5 @@
 #include "view/albumgridview.hpp"
+#include "util/artworkcache.hpp"
 
 #include <QApplication>
 #include <QBuffer>
@@ -20,6 +21,7 @@
 namespace
 {
 constexpr int AlbumIdRole     = Qt::UserRole + 10;
+constexpr int CoverUrlRole    = Qt::UserRole + 12;
 constexpr int CoverPixmapRole = Qt::UserRole + 13;
 
 int failures = 0;
@@ -92,18 +94,27 @@ QListWidgetItem *albumItem(const AlbumGridView &grid, const QString &id)
     return nullptr;
 }
 
+int logicalCoverSide(const AlbumGridView &grid)
+{
+    const QSize cell = grid.gridSize().isValid()
+        ? grid.gridSize() : QSize(184, 254);
+    return qMax(1, cell.width() - 22);
+}
+
 QPixmap coverPixmap(const AlbumGridView &grid, const QString &id)
 {
     QListWidgetItem *item = albumItem(grid, id);
-    return item ? item->data(CoverPixmapRole).value<QPixmap>() : QPixmap();
+    if (!item)
+        return {};
+    const QString url = item->data(CoverUrlRole).toString();
+    return ArtworkCache::instance().thumbnail(
+        url, logicalCoverSide(grid), grid.devicePixelRatioF());
 }
 
 int expectedCoverSide(const AlbumGridView &grid)
 {
-    const QSize cell = grid.gridSize().isValid()
-        ? grid.gridSize() : QSize(184, 254);
-    const int cover = qMax(1, cell.width() - 22);
-    return qMax(1, qRound(cover * qMax<qreal>(1.0, grid.devicePixelRatioF())));
+    return qMax(1, qRound(logicalCoverSide(grid)
+                         * qMax<qreal>(1.0, grid.devicePixelRatioF())));
 }
 }
 
@@ -166,6 +177,14 @@ int main(int argc, char **argv)
           "off-screen album covers are not requested up front");
     check(requestedPaths.size() < 40,
           "initial open only warms covers near the visible viewport");
+    QListWidgetItem *firstItem = albumItem(grid, QStringLiteral("1"));
+    check(firstItem && !firstItem->data(CoverPixmapRole).isValid(),
+          "grid cards do not retain per-item pixmaps");
+    check(ArtworkCache::instance().sourceCacheCostKb()
+              <= ArtworkCache::kSourceCacheKb
+          && ArtworkCache::instance().thumbnailCacheCostKb()
+              <= ArtworkCache::kThumbnailCacheKb,
+          "artwork memory caches stay within their byte budgets");
 
     const QPixmap first = coverPixmap(grid, QStringLiteral("1"));
     check(first.width() == expectedCoverSide(grid)
@@ -182,6 +201,12 @@ int main(int argc, char **argv)
           "scrolling to the end loads the last album cover");
     check(requestedPaths.contains(QStringLiteral("/cover-80.png")),
           "far album cover is requested once it enters the prefetch range");
+    QListWidgetItem *lastItem = albumItem(grid, QStringLiteral("80"));
+    check(lastItem && !lastItem->data(CoverPixmapRole).isValid(),
+          "scrolling does not attach thumbnail pixmaps to grid cards");
+    check(ArtworkCache::instance().thumbnailCacheCostKb()
+              <= ArtworkCache::kThumbnailCacheKb,
+          "scrolling keeps thumbnail memory within the shared cache budget");
 
     // Resizing should rescale covers that remain visible to the new card size.
     grid.resize(600, 450);

@@ -314,6 +314,7 @@ void FavoriteAlbumsView::setPageResult(const QJsonObject &result)
         return;
     }
 
+    QJsonArray appended;
     for (const QJsonValue &value : items) {
         const QJsonObject album = value.toObject();
         const QString id = albumIdOf(album);
@@ -321,6 +322,7 @@ void FavoriteAlbumsView::setPageResult(const QJsonObject &result)
             continue;
         m_albumIds.insert(id);
         m_albums.append(album);
+        appended.append(album);
     }
     m_total = qMax(total, m_albums.size());
     m_nextOffset = offset + items.size();
@@ -329,7 +331,16 @@ void FavoriteAlbumsView::setPageResult(const QJsonObject &result)
     m_loadMoreFailed = false;
     updateCountLabel();
     updateLoadMore();
-    rebuildViews(true);
+    // Default-order grid pages can be appended in place without rebuilding
+    // every card already loaded; sorted views still need a full reorder.
+    if (m_sortKey == SortDefault && m_gridMode && m_grid && m_stack
+        && !appended.isEmpty()) {
+        m_grid->appendAlbums(appended);
+        m_stack->setCurrentWidget(m_grid);
+        scheduleAutoLoadCheck();
+    } else {
+        rebuildViews(true);
+    }
 }
 
 void FavoriteAlbumsView::setLoadMoreError(const QString &error)

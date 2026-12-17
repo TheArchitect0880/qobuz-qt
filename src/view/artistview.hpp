@@ -128,7 +128,6 @@ private:
     int              m_pendingScrollRestore = -1;
 
     // Covers
-    QSet<QString> m_pendingCovers;
     QSet<QString> m_failedCovers;
     QHash<QString, QVector<QListWidgetItem *>> m_coverItems;
     QTimer *m_coverResizeTimer = nullptr;
@@ -157,10 +156,8 @@ private:
     void updateShuffleAvailability();
     void showBioDialog();
 
-    void queueCoverFetch(const QString &url);
     void scheduleVisibleCovers();
     void refreshVisibleCovers();
-    void applyCoverToGrid(const QString &url, const QPixmap &pixmap);
     void refreshCoverPixmaps();
     void activateAlbumItem(QListWidgetItem *item);
     void onAlbumContextMenu(const QPoint &pos);

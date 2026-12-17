@@ -41,7 +41,6 @@ namespace
 constexpr int AlbumIdRole      = Qt::UserRole + 10;
 constexpr int SubtitleRole     = Qt::UserRole + 11;
 constexpr int CoverUrlRole     = Qt::UserRole + 12;
-constexpr int CoverPixmapRole  = Qt::UserRole + 13;
 constexpr int AlbumJsonRole    = Qt::UserRole + 14;
 constexpr int QualityRole      = Qt::UserRole + 15;
 constexpr int ExplicitRole     = Qt::UserRole + 16;
@@ -96,30 +95,6 @@ QString albumCoverUrl(const QJsonObject &album)
     if (url.isEmpty())
         url = image["large"].toString();
     return url;
-}
-
-QPixmap squarePixmap(const QPixmap &source, int size)
-{
-    QPixmap out(size, size);
-    out.fill(QColor("#1a1a1a"));
-    if (source.isNull())
-        return out;
-    const QPixmap scaled = source.scaled(size, size, Qt::KeepAspectRatioByExpanding,
-                                         Qt::SmoothTransformation);
-    QPainter p(&out);
-    p.setRenderHint(QPainter::SmoothPixmapTransform);
-    p.drawPixmap((size - scaled.width()) / 2, (size - scaled.height()) / 2, scaled);
-    return out;
-}
-
-QPixmap scaledCoverPixmap(const QPixmap &source, int logicalSize, qreal dpr)
-{
-    if (source.isNull() || logicalSize <= 0)
-        return {};
-    const int physicalSize = qMax(1, qRound(logicalSize * qMax<qreal>(1.0, dpr)));
-    QPixmap out = squarePixmap(source, physicalSize);
-    out.setDevicePixelRatio(qMax<qreal>(1.0, dpr));
-    return out;
 }
 
 QPixmap roundedPixmap(const QPixmap &source, int size, qreal radius)
@@ -294,7 +269,11 @@ public:
         clip.addRoundedRect(cover, 4, 4);
         p->setClipPath(clip);
         p->fillRect(cover, QColor("#1a1a1a"));
-        const QPixmap pixmap = index.data(CoverPixmapRole).value<QPixmap>();
+        const QString coverUrl = index.data(CoverUrlRole).toString();
+        const qreal dpr = option.widget
+            ? qMax<qreal>(1.0, option.widget->devicePixelRatioF()) : 1.0;
+        const QPixmap pixmap = ArtworkCache::instance().thumbnail(
+            coverUrl, cover.width(), dpr);
         if (!pixmap.isNull()) {
             p->drawPixmap(cover, pixmap);
         } else {
@@ -481,9 +460,13 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
             m_pendingPortraitUrl.clear();
             m_artLabel->setPixmap(roundedPixmap(pixmap, kPortraitSize, 14));
         }
-        if (m_pendingCovers.remove(url)) {
+    });
+    connect(&ArtworkCache::instance(), &ArtworkCache::thumbnailLoaded, this,
+            [this](const QString &url, int, qreal, const QPixmap &) {
+        if (m_coverItems.contains(url)) {
             m_failedCovers.remove(url);
-            applyCoverToGrid(url, pixmap);
+            if (m_albumGrid)
+                m_albumGrid->viewport()->update();
         }
     });
     connect(&ArtworkCache::instance(), &ArtworkCache::failed, this,
@@ -494,7 +477,7 @@ ArtistView::ArtistView(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
             requestNextPortrait();
             return;
         }
-        if (m_pendingCovers.remove(url))
+        if (m_coverItems.contains(url))
             m_failedCovers.insert(url);
     });
 
@@ -1099,16 +1082,6 @@ void ArtistView::scheduleScrollRestore()
     });
 }
 
-void ArtistView::queueCoverFetch(const QString &url)
-{
-    if (url.isEmpty() || m_pendingCovers.contains(url)
-        || m_failedCovers.contains(url)
-        || !ArtworkCache::instance().pixmap(url).isNull())
-        return;
-    m_pendingCovers.insert(url);
-    ArtworkCache::instance().request(url);
-}
-
 QStringList ArtistView::portraitCandidates(const QJsonObject &artist) const
 {
     QStringList urls;
@@ -1248,22 +1221,6 @@ void ArtistView::onAlbumContextMenu(const QPoint &pos)
     menu.exec(m_albumGrid->viewport()->mapToGlobal(pos));
 }
 
-void ArtistView::applyCoverToGrid(const QString &url, const QPixmap &pixmap)
-{
-    if (!m_albumGrid || pixmap.isNull())
-        return;
-    const auto it = m_coverItems.constFind(url);
-    if (it == m_coverItems.constEnd())
-        return;
-    const QPixmap scaled = scaledCoverPixmap(
-        pixmap, m_albumGrid->coverSize(), m_albumGrid->devicePixelRatioF());
-    for (QListWidgetItem *item : *it) {
-        if (item)
-            item->setData(CoverPixmapRole, scaled);
-    }
-    m_albumGrid->viewport()->update();
-}
-
 void ArtistView::scheduleVisibleCovers()
 {
     if (m_coverViewportTimer)
@@ -1276,6 +1233,10 @@ void ArtistView::refreshVisibleCovers()
         || !m_scroll || !m_scroll->viewport())
         return;
     QRect visible = m_scroll->viewport()->rect().adjusted(0, -160, 0, 160);
+    const int coverSize = m_albumGrid->coverSize();
+    const qreal dpr = qMax<qreal>(1.0, m_albumGrid->devicePixelRatioF());
+    const bool deferRescale = m_coverResizeTimer && m_coverResizeTimer->isActive();
+    ArtworkCache &artwork = ArtworkCache::instance();
     for (int i = 0; i < m_albumGrid->count(); ++i) {
         QListWidgetItem *item = m_albumGrid->item(i);
         if (!item)
@@ -1286,35 +1247,24 @@ void ArtistView::refreshVisibleCovers()
         if (!visible.intersects(QRect(mappedTopLeft, itemRect.size())))
             continue;
         const QString coverUrl = item->data(CoverUrlRole).toString();
-        if (coverUrl.isEmpty() || !item->data(CoverPixmapRole).value<QPixmap>().isNull()
-            || m_pendingCovers.contains(coverUrl) || m_failedCovers.contains(coverUrl))
+        if (coverUrl.isEmpty() || m_failedCovers.contains(coverUrl))
             continue;
-        if (!ArtworkCache::instance().pixmap(coverUrl).isNull()) {
-            applyCoverToGrid(coverUrl, ArtworkCache::instance().pixmap(coverUrl));
+        if (deferRescale) {
+            if (!artwork.hasSource(coverUrl))
+                artwork.request(coverUrl);
             continue;
         }
-        queueCoverFetch(coverUrl);
+        if (!artwork.thumbnail(coverUrl, coverSize, dpr).isNull())
+            continue;
+        artwork.requestThumbnail(coverUrl, coverSize, dpr);
     }
 }
 
 void ArtistView::refreshCoverPixmaps()
 {
-    if (!m_albumGrid)
-        return;
-    const int coverSize = m_albumGrid->coverSize();
-    const qreal dpr = m_albumGrid->devicePixelRatioF();
-    for (int i = 0; i < m_albumGrid->count(); ++i) {
-        QListWidgetItem *item = m_albumGrid->item(i);
-        if (!item)
-            continue;
-        const QString url = item->data(CoverUrlRole).toString();
-        if (url.isEmpty())
-            continue;
-        const QPixmap source = ArtworkCache::instance().pixmap(url);
-        if (!source.isNull())
-            item->setData(CoverPixmapRole, scaledCoverPixmap(source, coverSize, dpr));
-    }
-    m_albumGrid->viewport()->update();
+    refreshVisibleCovers();
+    if (m_albumGrid)
+        m_albumGrid->viewport()->update();
 }
 
 void ArtistView::activateAlbumItem(QListWidgetItem *item)
