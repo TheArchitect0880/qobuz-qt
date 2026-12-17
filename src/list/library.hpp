@@ -84,6 +84,8 @@ namespace List
         QTreeWidgetItem *m_browsePlaylistsNode = nullptr;
 
         QHash<qint64, QTreeWidgetItem *> m_playlistItems;
+        QHash<qint64, QString> m_pendingOwnedPlaylists;
+        quint64 m_playlistsRequestId = 0;
 
         int m_favTrackCount  = -1;
         int m_favAlbumCount  = -1;
@@ -104,6 +106,8 @@ namespace List
         void updateCount(QTreeWidgetItem *item, int count);
         void updatePlaylistCount();
         void updateActiveSelection();
+        void upsertPlaylistItem(qint64 id, const QString &name, bool isOwner);
+        void notifyPlaylistListsChanged();
         void applyFilter();
         void restoreExpansionStates();
         void activateItem(QTreeWidgetItem *item);

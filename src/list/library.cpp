@@ -92,11 +92,23 @@ Library::Library(QobuzBackend *backend, QWidget *parent)
 
     connect(m_backend, &QobuzBackend::userPlaylistsLoaded,
             this, &Library::onUserPlaylistsLoaded);
+    auto handleCreatedPlaylist = [this](const QJsonObject &playlist) {
+        const qint64 id = static_cast<qint64>(playlist["id"].toDouble());
+        const QString name = playlist["name"].toString().trimmed();
+        if (id > 0 && !name.isEmpty()) {
+            m_pendingOwnedPlaylists.insert(id, name);
+            upsertPlaylistItem(id, name, true);
+        }
+        refresh();
+    };
     connect(m_backend, &QobuzBackend::playlistCreated,
-            this, [this](const QJsonObject &) { refresh(); });
+            this, handleCreatedPlaylist);
+    connect(m_backend, &QobuzBackend::playlistDuplicated,
+            this, handleCreatedPlaylist);
     connect(m_backend, &QobuzBackend::playlistDeleted,
             this, [this](const QJsonObject &result) {
         const qint64 deletedId = static_cast<qint64>(result["playlist_id"].toDouble());
+        m_pendingOwnedPlaylists.remove(deletedId);
         if (deletedId == m_openPlaylistId) {
             m_openPlaylistId = 0;
             emit openPlaylistDeleted();
@@ -197,7 +209,7 @@ void Library::buildStaticNodes()
 
 void Library::refresh()
 {
-    m_backend->getUserPlaylists();
+    m_playlistsRequestId = m_backend->getUserPlaylists();
 }
 
 void Library::clearUserData()
@@ -205,6 +217,8 @@ void Library::clearUserData()
     while (m_playlistsNode->childCount() > 0)
         delete m_playlistsNode->takeChild(0);
     m_playlistItems.clear();
+    m_pendingOwnedPlaylists.clear();
+    m_playlistsRequestId = 0;
     m_openPlaylistId = 0;
     m_activeItem = ActiveItem::None;
     m_activePlaylistId = 0;
@@ -292,8 +306,77 @@ void Library::updateActiveSelection()
     m_tree->scrollToItem(target);
 }
 
+void Library::notifyPlaylistListsChanged()
+{
+    QSet<qint64> allPlaylistIds;
+    QVector<QPair<qint64, QString>> editablePlaylists;
+    for (int i = 0; i < m_playlistsNode->childCount(); ++i) {
+        QTreeWidgetItem *item = m_playlistsNode->child(i);
+        if (!item)
+            continue;
+        const qint64 id = item->data(0, IdRole).toLongLong();
+        if (id <= 0)
+            continue;
+        allPlaylistIds.insert(id);
+        if (item->data(0, IsOwnerRole).toBool())
+            editablePlaylists.append({id, item->text(0)});
+    }
+    emit userPlaylistIdsChanged(allPlaylistIds);
+    emit userPlaylistsChanged(editablePlaylists);
+}
+
+void Library::upsertPlaylistItem(qint64 id, const QString &name, bool isOwner)
+{
+    if (id <= 0 || !m_playlistsNode)
+        return;
+    if (QTreeWidgetItem *existing = m_playlistItems.take(id)) {
+        const int index = m_playlistsNode->indexOfChild(existing);
+        if (index >= 0)
+            delete m_playlistsNode->takeChild(index);
+    }
+
+    const auto lessThan = [](const QString &leftName, qint64 leftId,
+                             const QString &rightName, qint64 rightId) {
+        const int cmp = QString::compare(leftName, rightName, Qt::CaseInsensitive);
+        return cmp != 0 ? cmp < 0 : leftId < rightId;
+    };
+    int insertAt = m_playlistsNode->childCount();
+    for (int i = 0; i < m_playlistsNode->childCount(); ++i) {
+        QTreeWidgetItem *child = m_playlistsNode->child(i);
+        if (!child)
+            continue;
+        const qint64 childId = child->data(0, IdRole).toLongLong();
+        if (lessThan(name, id, child->text(0), childId)) {
+            insertAt = i;
+            break;
+        }
+    }
+
+    auto *item = new QTreeWidgetItem(QStringList{name});
+    item->setData(0, TypeRole, NodePlaylist);
+    item->setData(0, IdRole, id);
+    item->setData(0, NameRole, name);
+    item->setData(0, IsOwnerRole, isOwner);
+    item->setIcon(0, Icon::playlist());
+    item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
+    item->setForeground(1, QColor("#9a9a9a"));
+    m_playlistsNode->insertChild(insertAt, item);
+    m_playlistItems.insert(id, item);
+
+    updatePlaylistCount();
+    applyFilter();
+    updateActiveSelection();
+    notifyPlaylistListsChanged();
+}
+
 void Library::onUserPlaylistsLoaded(const QJsonObject &result)
 {
+    const quint64 requestId = static_cast<quint64>(result["_request_id"].toDouble());
+    if (requestId != 0 && requestId != m_playlistsRequestId)
+        return;
+    if (requestId != 0)
+        m_playlistsRequestId = 0;
+
     while (m_playlistsNode->childCount() > 0)
         delete m_playlistsNode->takeChild(0);
     m_playlistItems.clear();
@@ -304,7 +387,7 @@ void Library::onUserPlaylistsLoaded(const QJsonObject &result)
         bool isOwner = false;
     };
 
-    QSet<qint64> allPlaylistIds;
+    QSet<qint64> seenIds;
     QVector<Row> rows;
     const qint64 myUserId = AppSettings::instance().userId();
     const QJsonArray items = result["items"].toArray();
@@ -315,10 +398,26 @@ void Library::onUserPlaylistsLoaded(const QJsonObject &result)
         Row row;
         row.id = id;
         row.name = pl["name"].toString();
-        row.isOwner = (myUserId > 0 && ownId == myUserId);
+        row.isOwner = (myUserId > 0 && ownId == myUserId)
+            || m_pendingOwnedPlaylists.contains(id);
         if (id > 0)
-            allPlaylistIds.insert(id);
+            seenIds.insert(id);
         rows.append(row);
+    }
+
+    // Keep locally confirmed creations visible until a fresh server listing
+    // includes them, so an older or lagging response cannot remove them.
+    for (auto it = m_pendingOwnedPlaylists.cbegin();
+         it != m_pendingOwnedPlaylists.cend(); ++it) {
+        if (!seenIds.contains(it.key()))
+            rows.append(Row{it.key(), it.value(), true});
+    }
+    for (auto it = m_pendingOwnedPlaylists.begin();
+         it != m_pendingOwnedPlaylists.end();) {
+        if (seenIds.contains(it.key()))
+            it = m_pendingOwnedPlaylists.erase(it);
+        else
+            ++it;
     }
 
     std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
@@ -326,7 +425,6 @@ void Library::onUserPlaylistsLoaded(const QJsonObject &result)
         return cmp != 0 ? cmp < 0 : a.id < b.id;
     });
 
-    QVector<QPair<qint64, QString>> editablePlaylists;
     for (const Row &row : rows) {
         auto *item = new QTreeWidgetItem(m_playlistsNode, QStringList{row.name});
         item->setData(0, TypeRole, NodePlaylist);
@@ -338,16 +436,12 @@ void Library::onUserPlaylistsLoaded(const QJsonObject &result)
         item->setForeground(1, QColor("#9a9a9a"));
         if (row.id > 0)
             m_playlistItems.insert(row.id, item);
-        if (row.isOwner)
-            editablePlaylists.append({row.id, row.name});
     }
 
     updatePlaylistCount();
     applyFilter();
     updateActiveSelection();
-
-    emit userPlaylistIdsChanged(allPlaylistIds);
-    emit userPlaylistsChanged(editablePlaylists);
+    notifyPlaylistListsChanged();
 }
 
 void Library::onContextMenuRequested(const QPoint &pos)

@@ -314,9 +314,11 @@ void QobuzBackend::getFavArtists(quint32 offset, quint32 limit)
     qobuz_backend_get_fav_artists(m_backend, offset, limit);
 }
 
-void QobuzBackend::getUserPlaylists(quint32 offset, quint32 limit)
+quint64 QobuzBackend::getUserPlaylists(quint32 offset, quint32 limit)
 {
-    qobuz_backend_get_user_playlists(m_backend, offset, limit);
+    const quint64 requestId = m_nextRequestId++;
+    qobuz_backend_get_user_playlists(m_backend, offset, limit, requestId);
+    return requestId;
 }
 
 quint64 QobuzBackend::getTrackLyrics(qint64 trackId)

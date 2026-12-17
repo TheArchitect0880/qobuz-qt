@@ -71,7 +71,7 @@ public:
     void getFavTracks(quint32 offset = 0, quint32 limit = 500);
     void getFavAlbums(quint32 offset = 0, quint32 limit = 100);
     void getFavArtists(quint32 offset = 0, quint32 limit = 100);
-    void getUserPlaylists(quint32 offset = 0, quint32 limit = 350);
+    quint64 getUserPlaylists(quint32 offset = 0, quint32 limit = 350);
     quint64 getTrackLyrics(qint64 trackId);
 
     // --- playback options ---

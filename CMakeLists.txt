@@ -181,6 +181,24 @@ set_tests_properties(slider_test PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
+add_executable(playlist_library_test
+    tests/playlist_library_test.cpp
+    src/backend/qobuzbackend.hpp
+    src/list/library.cpp
+    src/list/library.hpp
+    src/util/icon.hpp
+    src/util/settings.hpp
+)
+target_include_directories(playlist_library_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/include"
+)
+target_link_libraries(playlist_library_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
+add_test(NAME playlist_library_test COMMAND playlist_library_test)
+set_tests_properties(playlist_library_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+)
+
 add_executable(lyricsdock_test
     tests/lyricsdock_test.cpp
     src/backend/qobuzbackend.hpp

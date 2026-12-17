@@ -1695,6 +1695,7 @@ pub unsafe extern "C" fn qobuz_backend_get_user_playlists(
     ptr: *mut Backend,
     offset: u32,
     limit: u32,
+    request_id: u64,
 ) {
     let inner = &(*ptr).0;
     let client = inner.client.clone();
@@ -1713,7 +1714,12 @@ pub unsafe extern "C" fn qobuz_backend_get_user_playlists(
                 let total = r.playlists.as_ref().and_then(|p| p.total).unwrap_or(0);
                 (
                     EV_PLAYLISTS_OK,
-                    serde_json::json!({"items": items, "total": total}).to_string(),
+                    serde_json::json!({
+                        "items": items,
+                        "total": total,
+                        "_request_id": request_id,
+                    })
+                    .to_string(),
                 )
             }
             Err(e) => (EV_GENERIC_ERR, err_json(&e.to_string())),

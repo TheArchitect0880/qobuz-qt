@@ -443,7 +443,6 @@ void MainWindow::connectBackendSignals()
     });
     connect(m_backend, &QobuzBackend::playlistDuplicated, this,
             [this](const QJsonObject &playlist) {
-        m_library->refresh();
         statusBar()->showMessage(
             tr("Playlist duplicated: %1").arg(playlist["name"].toString()), 4000);
     });

@@ -107,7 +107,7 @@ void qobuz_backend_get_playlist_all(QobuzBackendOpaque *backend, int64_t playlis
 void qobuz_backend_get_fav_tracks(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit);
 void qobuz_backend_get_fav_albums(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit);
 void qobuz_backend_get_fav_artists(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit);
-void qobuz_backend_get_user_playlists(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit);
+void qobuz_backend_get_user_playlists(QobuzBackendOpaque *backend, uint32_t offset, uint32_t limit, uint64_t request_id);
 
 // Playback
 void qobuz_backend_get_track_lyrics(QobuzBackendOpaque *backend, int64_t track_id, uint64_t request_id);
