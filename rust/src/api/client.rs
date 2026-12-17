@@ -946,6 +946,9 @@ impl QobuzClient {
             .send()
             .await?;
         let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !status.is_success() {
             bail!("lyrics lookup failed (HTTP {status})");
         }
@@ -972,6 +975,9 @@ impl QobuzClient {
             .await
             .map_err(sanitize_reqwest_error)?;
         let status = doc_resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !status.is_success() {
             bail!("lyrics document request failed (HTTP {status})");
         }
@@ -2503,6 +2509,37 @@ mod tests {
         assert!(expires_at.is_none());
         assert!(events.lock().unwrap().is_empty());
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_lyrics_404_yields_none() {
+        let server = start_mock(|req, _| match req.path() {
+            "/track/lyricsUrl" => MockResponse::json(
+                404,
+                serde_json::json!({ "message": "not found" }),
+            ),
+            _ => MockResponse::json(404, serde_json::json!({})),
+        })
+        .await;
+        let (notifier, _events) = collect_events();
+        let client = QobuzClient::new_for_test(&server.base_url, notifier).unwrap();
+        assert_eq!(client.get_track_lyrics(42).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn lyrics_lookup_server_errors_still_fail() {
+        let server = start_mock(|req, _| match req.path() {
+            "/track/lyricsUrl" => MockResponse::json(
+                503,
+                serde_json::json!({ "message": "temporarily unavailable" }),
+            ),
+            _ => MockResponse::json(404, serde_json::json!({})),
+        })
+        .await;
+        let (notifier, _events) = collect_events();
+        let client = QobuzClient::new_for_test(&server.base_url, notifier).unwrap();
+        let err = client.get_track_lyrics(42).await.unwrap_err().to_string();
+        assert!(err.contains("HTTP 503"), "{err}");
     }
 
     #[tokio::test]
