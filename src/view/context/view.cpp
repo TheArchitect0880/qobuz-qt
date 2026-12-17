@@ -1,6 +1,7 @@
 #include "view.hpp"
 #include "../../util/album.hpp"
 #include "../../util/artworkcache.hpp"
+#include "../../util/quality.hpp"
 #include "../../util/style.hpp"
 
 #include <QWidget>
@@ -110,6 +111,7 @@ View::View(QobuzBackend *backend, QWidget *parent)
     QPalette qualPal = m_quality->palette();
     qualPal.setColor(QPalette::WindowText, Colors::SubduedText);
     m_quality->setPalette(qualPal);
+    m_quality->setToolTip(tr("Current stream quality"));
     layout->addWidget(m_quality);
 
     // Favorite button
@@ -202,22 +204,12 @@ void View::onTrackChanged(const QJsonObject &track)
     m_albumBtn->setCursor(!albumId.isEmpty() ? Qt::PointingHandCursor : Qt::ArrowCursor);
     m_albumBtn->setVisible(!albumTitle.isEmpty());
 
-    // Quality info (track-specific first, then album fallback)
-    int bits = track["maximum_bit_depth"].toInt();
-    double rate = track["maximum_sampling_rate"].toDouble();
-    if (bits <= 0)
-        bits = album["maximum_bit_depth"].toInt();
-    if (rate <= 0)
-        rate = album["maximum_sampling_rate"].toDouble();
-    if (bits > 0 && rate > 0) {
-        const QString rateStr = (rate == static_cast<int>(rate))
-            ? QString::number(static_cast<int>(rate))
-            : QString::number(rate, 'g', 4);
-        m_quality->setText(QStringLiteral("%1-bit / %2 kHz").arg(bits).arg(rateStr));
-        m_quality->show();
-    } else {
-        m_quality->hide();
-    }
+    // Quality info from the actual stream response, falling back to catalog
+    // metadata only for track events without stream details.
+    const QString quality = PlaybackQuality::label(
+        track, track["_stream_quality"].toObject());
+    m_quality->setText(quality);
+    m_quality->setVisible(!quality.isEmpty());
 
     // Favorite button
     const qint64 trackId = static_cast<qint64>(track["id"].toDouble());

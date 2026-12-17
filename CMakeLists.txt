@@ -196,6 +196,40 @@ set_tests_properties(slider_test PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
+add_executable(playback_quality_test
+    tests/playback_quality_test.cpp
+    src/util/album.hpp
+    src/util/quality.hpp
+)
+target_include_directories(playback_quality_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(playback_quality_test PRIVATE Qt6::Core)
+add_test(NAME playback_quality_test COMMAND playback_quality_test)
+
+add_executable(search_pagination_test
+    tests/search_pagination_test.cpp
+    src/view/sidepanel/view.cpp
+    src/view/sidepanel/view.hpp
+    src/backend/qobuzbackend.hpp
+    src/playqueue.cpp
+    src/playqueue.hpp
+    src/util/album.hpp
+    src/util/albumqueuehelper.hpp
+    src/util/clipboard.hpp
+    src/util/colors.hpp
+    src/util/pagination.hpp
+    src/util/style.hpp
+    src/util/trackinfo.hpp
+)
+target_include_directories(search_pagination_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/include"
+)
+target_link_libraries(search_pagination_test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
+add_test(NAME search_pagination_test COMMAND search_pagination_test)
+set_tests_properties(search_pagination_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+)
+
 add_executable(playlist_library_test
     tests/playlist_library_test.cpp
     src/backend/qobuzbackend.hpp

@@ -2,6 +2,8 @@
 #include "../../util/album.hpp"
 #include "../../util/clipboard.hpp"
 #include "../../util/colors.hpp"
+#include "../../util/pagination.hpp"
+#include "../../util/style.hpp"
 #include "../../util/trackinfo.hpp"
 
 #include <QVBoxLayout>
@@ -11,12 +13,16 @@
 #include <QFont>
 #include <QJsonArray>
 #include <QMenu>
+#include <QScrollBar>
+#include <QShowEvent>
 #include <QDateTime>
 #include <QLabel>
+#include <QTimer>
 
 static constexpr int IdRole   = Qt::UserRole + 1;
 static constexpr int TypeRole = Qt::UserRole + 2;
 static constexpr int JsonRole = Qt::UserRole + 3;
+static constexpr quint32 SearchPageSize = 20;
 
 namespace SidePanel
 {
@@ -34,7 +40,7 @@ SearchTab::SearchTab(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     // Search bar
     auto *barLayout = new QHBoxLayout;
     m_searchBox     = new QLineEdit(this);
-    m_searchBox->setPlaceholderText(tr("Search Qobuz..."));
+    m_searchBox->setPlaceholderText(tr("Search Qobuz or paste an album link..."));
     m_searchBox->setClearButtonEnabled(true);
     m_searchBtn = new QPushButton(tr("Search"), this);
     barLayout->addWidget(m_searchBox);
@@ -85,16 +91,40 @@ SearchTab::SearchTab(QobuzBackend *backend, PlayQueue *queue, QWidget *parent)
     m_resultTabs->addTab(m_artistResults, tr("Artists"));
     layout->addWidget(m_resultTabs);
 
+    auto *loadMoreRow = new QHBoxLayout;
+    loadMoreRow->setContentsMargins(0, 2, 0, 0);
+    loadMoreRow->addStretch(1);
+    m_loadMoreBtn = new QPushButton(tr("Load more results"), this);
+    m_loadMoreBtn->setObjectName(QStringLiteral("searchLoadMoreButton"));
+    m_loadMoreBtn->setAccessibleName(tr("Load more search results"));
+    m_loadMoreBtn->setStyleSheet(AppStyle::controlButtonStyle());
+    m_loadMoreBtn->setCursor(Qt::PointingHandCursor);
+    m_loadMoreBtn->hide();
+    loadMoreRow->addWidget(m_loadMoreBtn);
+    loadMoreRow->addStretch(1);
+    layout->addLayout(loadMoreRow);
+
     connect(m_searchBtn, &QPushButton::clicked,  this, &SearchTab::onSearchSubmit);
     connect(m_searchBox, &QLineEdit::returnPressed, this, &SearchTab::onSearchSubmit);
+    connect(m_loadMoreBtn, &QPushButton::clicked, this, &SearchTab::onLoadMoreClicked);
 
     connect(m_backend, &QobuzBackend::searchResult, this, &SearchTab::onSearchResult);
     connect(m_backend, &QobuzBackend::mostPopularResult, this, &SearchTab::onMostPopularResult);
     connect(m_backend, &QobuzBackend::searchFailed, this, &SearchTab::onSearchFailed);
 
+    connect(m_resultTabs, &QTabWidget::currentChanged, this, [this](int) {
+        updateSearchLoadMore();
+        QTimer::singleShot(0, this, [this] { maybeLoadMoreAtEnd(); });
+    });
     for (QTreeWidget *tree : {m_topResults, m_trackResults, m_albumResults, m_artistResults}) {
         connect(tree, &QTreeWidget::itemDoubleClicked, this, &SearchTab::onItemDoubleClicked);
         connect(tree, &QTreeWidget::itemActivated, this, &SearchTab::onItemDoubleClicked);
+    }
+    for (QTreeWidget *tree : {m_trackResults, m_albumResults, m_artistResults}) {
+        connect(tree->verticalScrollBar(), &QScrollBar::valueChanged, this,
+                [this](int) { maybeLoadMoreAtEnd(); });
+        connect(tree->verticalScrollBar(), &QScrollBar::rangeChanged, this,
+                [this](int, int) { maybeLoadMoreAtEnd(); });
     }
 
     // Context menus
@@ -126,13 +156,25 @@ void SearchTab::clearResults()
     ++m_searchRequestId;
     m_pendingSearch = false;
     m_pendingPopular = false;
+    m_loadingMore = false;
+    m_loadMoreFailed = false;
+    m_loadMoreError.clear();
     m_searchError.clear();
+    m_searchQuery.clear();
+    m_nextSearchOffset = 0;
+    m_trackTotal = -1;
+    m_albumTotal = -1;
+    m_artistTotal = -1;
+    m_trackResultIds.clear();
+    m_albumResultIds.clear();
+    m_artistResultIds.clear();
     m_searchBox->clear();
     m_topResults->clear();
     m_trackResults->clear();
     m_albumResults->clear();
     m_artistResults->clear();
     m_statusLabel->hide();
+    updateSearchLoadMore();
 }
 
 void SearchTab::onSearchSubmit()
@@ -140,7 +182,23 @@ void SearchTab::onSearchSubmit()
     const QString q = m_searchBox->text().trimmed();
     if (q.isEmpty())
         return;
+    const QString albumId = AlbumInfo::albumIdFromUrl(q);
+    if (!albumId.isEmpty()) {
+        emit albumSelected(albumId);
+        return;
+    }
     ++m_searchRequestId;
+    m_searchQuery = q;
+    m_nextSearchOffset = 0;
+    m_loadingMore = false;
+    m_loadMoreFailed = false;
+    m_loadMoreError.clear();
+    m_trackTotal = -1;
+    m_albumTotal = -1;
+    m_artistTotal = -1;
+    m_trackResultIds.clear();
+    m_albumResultIds.clear();
+    m_artistResultIds.clear();
     m_pendingSearch = true;
     m_pendingPopular = true;
     m_searchError.clear();
@@ -150,14 +208,21 @@ void SearchTab::onSearchSubmit()
     m_artistResults->clear();
     m_resultTabs->setCurrentIndex(0);
     updateSearchStatus();
+    updateSearchLoadMore();
     m_backend->mostPopularSearch(q, 8, m_searchRequestId);
-    m_backend->search(q, 0, 20, m_searchRequestId);
+    m_backend->search(q, 0, SearchPageSize, m_searchRequestId);
 }
 
 void SearchTab::updateSearchStatus()
 {
     if (m_pendingSearch || m_pendingPopular) {
         m_statusLabel->setText(tr("Searching…"));
+        m_statusLabel->show();
+        return;
+    }
+    if (m_loadMoreFailed) {
+        m_statusLabel->setText(
+            tr("Couldn't load more results: %1").arg(m_loadMoreError));
         m_statusLabel->show();
         return;
     }
@@ -181,13 +246,23 @@ void SearchTab::onSearchFailed(quint64 requestId, const QString &kind, const QSt
 {
     if (requestId == 0 || requestId != m_searchRequestId)
         return;
-    if (kind == QStringLiteral("most_popular"))
+    if (kind == QStringLiteral("most_popular")) {
         m_pendingPopular = false;
-    else
-        m_pendingSearch = false;
-    if (kind == QStringLiteral("search"))
-        m_searchError = error;
+        updateSearchStatus();
+        return;
+    }
+    if (m_loadingMore) {
+        m_loadingMore = false;
+        m_loadMoreFailed = true;
+        m_loadMoreError = error;
+        updateSearchStatus();
+        updateSearchLoadMore();
+        return;
+    }
+    m_pendingSearch = false;
+    m_searchError = error;
     updateSearchStatus();
+    updateSearchLoadMore();
 }
 
 void SearchTab::onMostPopularResult(const QJsonObject &result)
@@ -251,65 +326,206 @@ void SearchTab::onMostPopularResult(const QJsonObject &result)
     updateSearchStatus();
 }
 
+void SearchTab::appendTrackResults(const QJsonArray &items)
+{
+    for (const auto &v : items) {
+        const QJsonObject t = v.toObject();
+        const qint64 trackId = static_cast<qint64>(t["id"].toDouble());
+        if (trackId > 0 && m_trackResultIds.contains(trackId))
+            continue;
+        if (trackId > 0)
+            m_trackResultIds.insert(trackId);
+        const QString performer = t["performer"].toObject()["name"].toString();
+        const QString album     = t["album"].toObject()["title"].toString();
+        auto *item = new QTreeWidgetItem(m_trackResults,
+            QStringList{t["title"].toString(), performer, album});
+        item->setData(0, IdRole,   trackId);
+        item->setData(0, TypeRole, QStringLiteral("track"));
+        item->setData(0, JsonRole, t);
+    }
+}
+
+void SearchTab::appendAlbumResults(const QJsonArray &items)
+{
+    QFont hiResFont;
+    hiResFont.setBold(true);
+    hiResFont.setPointSizeF(hiResFont.pointSizeF() * 0.85);
+
+    for (const auto &v : items) {
+        const QJsonObject a  = v.toObject();
+        const QString albumId = a["id"].toString();
+        if (!albumId.isEmpty() && m_albumResultIds.contains(albumId))
+            continue;
+        if (!albumId.isEmpty())
+            m_albumResultIds.insert(albumId);
+        const QString artist = AlbumInfo::artistName(a);
+        const bool hiRes     = AlbumInfo::isHiRes(a);
+        const QString title  = AlbumInfo::displayTitle(a);
+
+        auto *item = new QTreeWidgetItem(m_albumResults,
+            QStringList{QString(), title, artist});
+        if (hiRes) {
+            item->setText(0, QStringLiteral("H"));
+            item->setForeground(0, Colors::QobuzOrange);
+            item->setFont(0, hiResFont);
+            item->setTextAlignment(0, Qt::AlignCenter);
+        }
+        item->setData(0, TypeRole, QStringLiteral("album"));
+        item->setData(1, IdRole,   albumId);
+        item->setData(0, JsonRole, a);
+    }
+}
+
+void SearchTab::appendArtistResults(const QJsonArray &items)
+{
+    for (const auto &v : items) {
+        const QJsonObject ar = v.toObject();
+        const qint64 artistId = static_cast<qint64>(ar["id"].toDouble());
+        if (artistId > 0 && m_artistResultIds.contains(artistId))
+            continue;
+        if (artistId > 0)
+            m_artistResultIds.insert(artistId);
+        auto *item = new QTreeWidgetItem(m_artistResults,
+            QStringList{ar["name"].toString()});
+        item->setData(0, IdRole,   artistId);
+        item->setData(0, TypeRole, QStringLiteral("artist"));
+    }
+}
+
 void SearchTab::onSearchResult(const QJsonObject &result)
 {
     const quint64 requestId = static_cast<quint64>(result["_request_id"].toDouble());
     if (requestId == 0 || requestId != m_searchRequestId)
         return;
+    const bool appending = m_loadingMore;
+
+    if (appending) {
+        m_nextSearchOffset += SearchPageSize;
+    } else {
+        m_nextSearchOffset = SearchPageSize;
+        m_trackResults->clear();
+        m_albumResults->clear();
+        m_artistResults->clear();
+        m_trackResultIds.clear();
+        m_albumResultIds.clear();
+        m_artistResultIds.clear();
+        m_trackTotal = -1;
+        m_albumTotal = -1;
+        m_artistTotal = -1;
+    }
+
+    const QJsonValue tracksValue = result.value(QStringLiteral("tracks"));
+    if (tracksValue.isObject()) {
+        const QJsonObject category = tracksValue.toObject();
+        appendTrackResults(category["items"].toArray());
+        if (category["total"].isDouble())
+            m_trackTotal = category["total"].toInt();
+    }
+    const QJsonValue albumsValue = result.value(QStringLiteral("albums"));
+    if (albumsValue.isObject()) {
+        const QJsonObject category = albumsValue.toObject();
+        appendAlbumResults(category["items"].toArray());
+        if (category["total"].isDouble())
+            m_albumTotal = category["total"].toInt();
+    }
+    const QJsonValue artistsValue = result.value(QStringLiteral("artists"));
+    if (artistsValue.isObject()) {
+        const QJsonObject category = artistsValue.toObject();
+        appendArtistResults(category["items"].toArray());
+        if (category["total"].isDouble())
+            m_artistTotal = category["total"].toInt();
+    }
+
     m_pendingSearch = false;
-    // Populate tracks
-    m_trackResults->clear();
-    const QJsonArray tracks = result["tracks"].toObject()["items"].toArray();
-    for (const auto &v : tracks) {
-        const QJsonObject t = v.toObject();
-        const QString performer = t["performer"].toObject()["name"].toString();
-        const QString album     = t["album"].toObject()["title"].toString();
-        auto *item = new QTreeWidgetItem(m_trackResults,
-            QStringList{t["title"].toString(), performer, album});
-        item->setData(0, IdRole,   static_cast<qint64>(t["id"].toDouble()));
-        item->setData(0, TypeRole, QStringLiteral("track"));
-        item->setData(0, JsonRole, t);
-    }
-
-    // Populate albums
-    m_albumResults->clear();
-    {
-        QFont hiResFont;
-        hiResFont.setBold(true);
-        hiResFont.setPointSizeF(hiResFont.pointSizeF() * 0.85);
-
-        const QJsonArray albums = result["albums"].toObject()["items"].toArray();
-        for (const auto &v : albums) {
-            const QJsonObject a  = v.toObject();
-            const QString artist = AlbumInfo::artistName(a);
-            const bool hiRes     = AlbumInfo::isHiRes(a);
-            const QString title  = AlbumInfo::displayTitle(a);
-
-            auto *item = new QTreeWidgetItem(m_albumResults,
-                QStringList{QString(), title, artist});
-            if (hiRes) {
-                item->setText(0, QStringLiteral("H"));
-                item->setForeground(0, Colors::QobuzOrange);
-                item->setFont(0, hiResFont);
-                item->setTextAlignment(0, Qt::AlignCenter);
-            }
-            item->setData(0, TypeRole, QStringLiteral("album"));
-            item->setData(1, IdRole,   a["id"].toString());
-            item->setData(0, JsonRole, a);
-        }
-    }
-
-    // Populate artists
-    m_artistResults->clear();
-    const QJsonArray artists = result["artists"].toObject()["items"].toArray();
-    for (const auto &v : artists) {
-        const QJsonObject ar = v.toObject();
-        auto *item = new QTreeWidgetItem(m_artistResults,
-            QStringList{ar["name"].toString()});
-        item->setData(0, IdRole,   static_cast<qint64>(ar["id"].toDouble()));
-        item->setData(0, TypeRole, QStringLiteral("artist"));
-    }
+    m_loadingMore = false;
+    m_loadMoreFailed = false;
+    m_loadMoreError.clear();
     updateSearchStatus();
+    updateSearchLoadMore();
+    QTimer::singleShot(0, this, [this] { maybeLoadMoreAtEnd(); });
+}
+
+QTreeWidget *SearchTab::currentPagedTree() const
+{
+    if (!m_resultTabs)
+        return nullptr;
+    QWidget *current = m_resultTabs->currentWidget();
+    if (current == m_trackResults)
+        return m_trackResults;
+    if (current == m_albumResults)
+        return m_albumResults;
+    if (current == m_artistResults)
+        return m_artistResults;
+    return nullptr;
+}
+
+bool SearchTab::activeCategoryHasMore() const
+{
+    QTreeWidget *tree = currentPagedTree();
+    if (!tree)
+        return false;
+    int total = -1;
+    if (tree == m_trackResults)
+        total = m_trackTotal;
+    else if (tree == m_albumResults)
+        total = m_albumTotal;
+    else if (tree == m_artistResults)
+        total = m_artistTotal;
+    return total >= 0 && tree->topLevelItemCount() < total;
+}
+
+void SearchTab::updateSearchLoadMore()
+{
+    if (!m_loadMoreBtn)
+        return;
+    const bool pagedTab = currentPagedTree() != nullptr;
+    const bool show = pagedTab
+        && (m_loadingMore || m_loadMoreFailed || activeCategoryHasMore());
+    m_loadMoreBtn->setVisible(show);
+    m_loadMoreBtn->setEnabled(!m_loadingMore);
+    m_loadMoreBtn->setText(m_loadingMore
+        ? tr("Loading…")
+        : m_loadMoreFailed
+            ? tr("Retry loading more")
+            : tr("Load more results"));
+}
+
+void SearchTab::maybeLoadMoreAtEnd()
+{
+    if (!isVisible() || m_loadingMore || m_loadMoreFailed || m_pendingSearch
+        || m_searchQuery.isEmpty())
+        return;
+    QTreeWidget *tree = currentPagedTree();
+    if (!tree || !activeCategoryHasMore())
+        return;
+    if (!AutoPagination::atScrollEnd(tree->verticalScrollBar()))
+        return;
+    requestNextSearchPage();
+}
+
+void SearchTab::requestNextSearchPage()
+{
+    if (m_loadingMore || m_pendingSearch || m_searchQuery.isEmpty()
+        || !activeCategoryHasMore())
+        return;
+    m_loadingMore = true;
+    m_loadMoreFailed = false;
+    m_loadMoreError.clear();
+    updateSearchStatus();
+    updateSearchLoadMore();
+    m_backend->search(m_searchQuery, m_nextSearchOffset, SearchPageSize,
+                      m_searchRequestId);
+}
+
+void SearchTab::onLoadMoreClicked()
+{
+    requestNextSearchPage();
+}
+
+void SearchTab::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    QTimer::singleShot(0, this, [this] { maybeLoadMoreAtEnd(); });
 }
 
 void SearchTab::onItemDoubleClicked(QTreeWidgetItem *item, int)

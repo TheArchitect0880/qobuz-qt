@@ -21,6 +21,14 @@ pub enum PlayerCommand {
     SetVolume(u8),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct StreamQuality {
+    pub format_id: Option<i32>,
+    pub mime_type: Option<String>,
+    pub sampling_rate: Option<f64>,
+    pub bit_depth: Option<i32>,
+}
+
 #[derive(Clone)]
 pub struct TrackInfo {
     pub request_id: u64,
@@ -31,6 +39,7 @@ pub struct TrackInfo {
     pub encryption_key: Option<String>,
     pub replaygain_db: Option<f64>,
     pub prefetch_data: Option<decoder::PrefetchData>,
+    pub stream_quality: StreamQuality,
 }
 
 pub enum PlaybackEnd {
@@ -124,7 +133,16 @@ impl EventSink {
                 "track_id": info.track.id,
             }),
         );
-        if let Ok(json) = serde_json::to_string(&info.track) {
+        let mut event = serde_json::to_value(&info.track)
+            .unwrap_or(serde_json::Value::Null);
+        if let Some(obj) = event.as_object_mut() {
+            obj.insert(
+                "_stream_quality".to_string(),
+                serde_json::to_value(&info.stream_quality)
+                    .unwrap_or(serde_json::Value::Null),
+            );
+        }
+        if let Ok(json) = serde_json::to_string(&event) {
             call_cb(self.cb, self.ud, EV_TRACK_CHANGED, &json);
         }
         self.emit_json(

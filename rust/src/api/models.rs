@@ -87,6 +87,7 @@ pub struct TrackFileUrlDto {
     pub format_id: Option<i32>,
     pub mime_type: Option<String>,
     pub sampling_rate: Option<f64>,
+    #[serde(default, alias = "bits_depth")]
     pub bit_depth: Option<i32>,
     /// qbz-1 encryption key: "qbz-1.<base64url_aes_key>.<base64url_iv>"
     pub key: Option<String>,
@@ -316,5 +317,18 @@ mod tests {
         let value = serde_json::to_value(&album).unwrap();
         assert_eq!(value["artists"][0]["name"], "Artist A");
         assert_eq!(value["artists"][1]["name"], "Artist B");
+    }
+
+    #[test]
+    fn track_file_url_accepts_bits_depth_alias() {
+        let dto: TrackFileUrlDto = serde_json::from_value(serde_json::json!({
+            "format_id": 7,
+            "sampling_rate": 48000,
+            "bits_depth": 24,
+            "mime_type": "audio/flac"
+        }))
+        .unwrap();
+        assert_eq!(dto.bit_depth, Some(24));
+        assert_eq!(dto.sampling_rate, Some(48000.0));
     }
 }

@@ -1791,6 +1791,12 @@ pub unsafe extern "C" fn qobuz_backend_play_track(
             return;
         }
         let encryption_key = url_dto.key.clone();
+        let stream_quality = player::StreamQuality {
+            format_id: url_dto.format_id.or(Some(format.id())),
+            mime_type: url_dto.mime_type.clone(),
+            sampling_rate: url_dto.sampling_rate,
+            bit_depth: url_dto.bit_depth,
+        };
 
         let (url, n_segments) =
             if let (Some(tmpl), Some(n)) = (url_dto.url_template, url_dto.n_segments) {
@@ -1820,6 +1826,7 @@ pub unsafe extern "C" fn qobuz_backend_play_track(
             encryption_key,
             replaygain_db,
             prefetch_data: None,
+            stream_quality,
         }));
     });
 }
@@ -2037,6 +2044,12 @@ pub unsafe extern "C" fn qobuz_backend_prefetch_track(
             return;
         }
         let encryption_key = url_dto.key.clone();
+        let stream_quality = player::StreamQuality {
+            format_id: url_dto.format_id.or(Some(format.id())),
+            mime_type: url_dto.mime_type.clone(),
+            sampling_rate: url_dto.sampling_rate,
+            bit_depth: url_dto.bit_depth,
+        };
         let (url, n_segments) =
             if let (Some(tmpl), Some(n)) = (url_dto.url_template, url_dto.n_segments) {
                 (tmpl, n)
@@ -2082,6 +2095,7 @@ pub unsafe extern "C" fn qobuz_backend_prefetch_track(
             encryption_key,
             replaygain_db,
             prefetch_data,
+            stream_quality,
         }));
         if prefetch_generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
             let _ = cmd_tx.send(player::PlayerCommand::CancelPrefetched);

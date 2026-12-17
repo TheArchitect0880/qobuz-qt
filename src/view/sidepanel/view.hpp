@@ -9,12 +9,14 @@
 #include <QTabWidget>
 #include <QLineEdit>
 #include <QTreeWidget>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QVector>
 #include <QPair>
 #include <QSet>
 class QLabel;
 class QPushButton;
+class QShowEvent;
 
 namespace SidePanel
 {
@@ -29,6 +31,9 @@ namespace SidePanel
         void setUserPlaylists(const QVector<QPair<qint64, QString>> &playlists);
         void setFavTrackIds(const QSet<qint64> &ids) { m_favTrackIds = ids; }
         void setFavAlbumIds(const QSet<QString> &ids) { m_favAlbumIds = ids; }
+
+    protected:
+        void showEvent(QShowEvent *event) override;
 
     signals:
         void albumSelected(const QString &albumId);
@@ -47,6 +52,7 @@ namespace SidePanel
         void onSearchFailed(quint64 requestId, const QString &kind, const QString &error);
         void onSearchSubmit();
         void onItemDoubleClicked(QTreeWidgetItem *item, int column);
+        void onLoadMoreClicked();
 
     private:
         QobuzBackend     *m_backend    = nullptr;
@@ -60,6 +66,7 @@ namespace SidePanel
         QTreeWidget      *m_trackResults  = nullptr;
         QTreeWidget      *m_albumResults  = nullptr;
         QTreeWidget      *m_artistResults = nullptr;
+        QPushButton      *m_loadMoreBtn = nullptr;
         QVector<QPair<qint64, QString>> m_userPlaylists;
         QSet<qint64>      m_favTrackIds;
         QSet<QString>     m_favAlbumIds;
@@ -67,10 +74,29 @@ namespace SidePanel
         bool              m_pendingSearch = false;
         bool              m_pendingPopular = false;
         QString           m_searchError;
+        QString           m_searchQuery;
+        quint32           m_nextSearchOffset = 0;
+        bool              m_loadingMore = false;
+        bool              m_loadMoreFailed = false;
+        QString           m_loadMoreError;
+        int               m_trackTotal = -1;
+        int               m_albumTotal = -1;
+        int               m_artistTotal = -1;
+        QSet<qint64>      m_trackResultIds;
+        QSet<QString>     m_albumResultIds;
+        QSet<qint64>      m_artistResultIds;
         QString           m_lastActivatedKey;
         qint64            m_lastActivatedMs = 0;
 
         void updateSearchStatus();
+        void appendTrackResults(const QJsonArray &items);
+        void appendAlbumResults(const QJsonArray &items);
+        void appendArtistResults(const QJsonArray &items);
+        QTreeWidget *currentPagedTree() const;
+        bool activeCategoryHasMore() const;
+        void updateSearchLoadMore();
+        void maybeLoadMoreAtEnd();
+        void requestNextSearchPage();
 
         void onTopResultContextMenu(const QPoint &pos);
         void onTrackContextMenu(const QPoint &pos);

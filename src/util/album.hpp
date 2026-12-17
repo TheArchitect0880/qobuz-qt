@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QCoreApplication>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
@@ -165,6 +166,36 @@ inline QString webUrl(const QString &albumId)
         return {};
     return QStringLiteral("https://open.qobuz.com/album/")
         + QString::fromLatin1(QUrl::toPercentEncoding(id));
+}
+
+/// Extracts an album ID from an open/play.qobuz.com album link pasted into
+/// search. Returns an empty string when the text is not an album URL.
+inline QString albumIdFromUrl(const QString &text)
+{
+    QString raw = text.trimmed();
+    if (raw.isEmpty() || raw.contains(QLatin1Char(' ')))
+        return {};
+    if (!raw.contains(QStringLiteral("://")))
+        raw.prepend(QStringLiteral("https://"));
+    const QUrl url(raw, QUrl::StrictMode);
+    if (!url.isValid())
+        return {};
+    const QString scheme = url.scheme().toLower();
+    if (scheme != QStringLiteral("https") && scheme != QStringLiteral("http"))
+        return {};
+    const QString host = url.host().toLower();
+    if (host != QStringLiteral("open.qobuz.com")
+        && host != QStringLiteral("play.qobuz.com"))
+        return {};
+    const QStringList segments = url.path(QUrl::FullyEncoded)
+        .split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    if (segments.size() < 2
+        || segments.at(0).compare(QStringLiteral("album"), Qt::CaseInsensitive) != 0)
+        return {};
+    const QString id = QUrl::fromPercentEncoding(segments.at(1).toUtf8()).trimmed();
+    if (id.isEmpty() || id.contains(QLatin1Char('/')) || id.contains(QLatin1Char(' ')))
+        return {};
+    return id;
 }
 
 inline QJsonArray awards(const QJsonObject &album)
