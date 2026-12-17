@@ -75,6 +75,7 @@ private:
     bool m_hasMore = false;
     bool m_loadingMore = false;
     bool m_loadMoreFailed = false;
+    bool m_rebuilding = false;
     SortKey m_sortKey = SortDefault;
     bool m_descending = false;
     bool m_gridMode = true;

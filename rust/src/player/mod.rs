@@ -31,6 +31,7 @@ pub struct StreamQuality {
 #[derive(Clone)]
 pub struct TrackInfo {
     pub request_id: u64,
+    pub manual_play: bool,
     pub prefetch_generation: u64,
     pub track: TrackDto,
     pub url: String,
@@ -70,6 +71,7 @@ pub struct PlayerStatus {
     pub seek_target_ms: Arc<AtomicU64>,
     pub seek_request_id: Arc<AtomicU64>,
     pub active_request_id: Arc<AtomicU64>,
+    pub latest_play_request: Arc<AtomicU64>,
     pub replaygain_gain: Arc<std::sync::Mutex<f32>>,
     pub gapless: Arc<AtomicBool>,
     pub prefetch_generation: Arc<AtomicU64>,
@@ -90,6 +92,7 @@ impl PlayerStatus {
             seek_target_ms: Arc::new(AtomicU64::new(0)),
             seek_request_id: Arc::new(AtomicU64::new(0)),
             active_request_id: Arc::new(AtomicU64::new(0)),
+            latest_play_request: Arc::new(AtomicU64::new(0)),
             replaygain_gain: Arc::new(std::sync::Mutex::new(1.0)),
             gapless: Arc::new(AtomicBool::new(false)),
             prefetch_generation: Arc::new(AtomicU64::new(0)),
@@ -322,7 +325,11 @@ fn player_loop(
                     break 'outer;
                 }
                 match rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(PlayerCommand::Play(info)) => break info,
+                    Ok(PlayerCommand::Play(info)) => {
+                        if status.latest_play_request.load(Ordering::Acquire) == info.request_id {
+                            break info;
+                        }
+                    }
                     Ok(PlayerCommand::QueueNext(mut info)) => {
                         // Idle queue-next is only a prepared prefetch; it must
                         // never start playback on its own.

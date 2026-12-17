@@ -133,14 +133,22 @@ void TransfersPanel::onContextMenuRequested(const QPoint &pos)
     const QString kind = info["kind"].toString();
     const QString sourceId = info["id"].toString();
     QJsonArray failedIds;
+    QJsonArray failedPlaylistIds;
     QSet<qint64> seenFailedIds;
+    QSet<qint64> seenPlaylistIds;
     for (const auto &value : info["failed_items"].toArray()) {
-        const qint64 trackId = static_cast<qint64>(
-            value.toObject()["track_id"].toDouble());
-        if (trackId <= 0 || seenFailedIds.contains(trackId))
-            continue;
-        seenFailedIds.insert(trackId);
-        failedIds.append(trackId);
+        const QJsonObject failure = value.toObject();
+        const qint64 trackId = static_cast<qint64>(failure["track_id"].toDouble());
+        if (trackId > 0 && !seenFailedIds.contains(trackId)) {
+            seenFailedIds.insert(trackId);
+            failedIds.append(trackId);
+        }
+        const qint64 playlistTrackId = static_cast<qint64>(
+            failure["playlist_track_id"].toDouble());
+        if (playlistTrackId > 0 && !seenPlaylistIds.contains(playlistTrackId)) {
+            seenPlaylistIds.insert(playlistTrackId);
+            failedPlaylistIds.append(playlistTrackId);
+        }
     }
 
     QMenu menu(this);
@@ -154,15 +162,19 @@ void TransfersPanel::onContextMenuRequested(const QPoint &pos)
             && (kind == QLatin1String("album")
                 || kind == QLatin1String("playlist")
                 || kind == QLatin1String("track"))) {
-            const QString retryText = failedIds.size() == 1
+            const int retryCount = kind == QLatin1String("playlist")
+                    && !failedPlaylistIds.isEmpty()
+                ? failedPlaylistIds.size() : failedIds.size();
+            const QString retryText = retryCount == 1
                 ? tr("Retry failed track")
-                : tr("Retry failed tracks (%1)").arg(failedIds.size());
+                : tr("Retry failed tracks (%1)").arg(retryCount);
             auto *retry = menu.addAction(
                 Icon::get(QStringLiteral("view-refresh")), retryText);
             const QJsonObject request{
                 {"kind", kind},
                 {"id", sourceId},
                 {"track_ids", failedIds},
+                {"playlist_track_ids", failedPlaylistIds},
                 {"format_id", info["format_id"].toInt(7)},
             };
             connect(retry, &QAction::triggered, this, [this, request] {
@@ -217,6 +229,12 @@ void TransfersPanel::upsertTransfer(const QJsonObject &info, const QString &stat
 
     QJsonObject merged = item->data(0, InfoRole).toJsonObject();
     for (auto it = info.begin(); it != info.end(); ++it) {
+        if (it.key() == QLatin1String("total_bytes") && it.value().isNull()) {
+            // A backup attempt may have no Content-Length; do not keep the
+            // previous attempt's denominator and show a bogus percentage.
+            merged.remove(QStringLiteral("total_bytes"));
+            continue;
+        }
         if (!it.value().isUndefined() && !it.value().isNull())
             merged.insert(it.key(), it.value());
     }
@@ -229,6 +247,10 @@ void TransfersPanel::upsertTransfer(const QJsonObject &info, const QString &stat
     const QString rawStatus = statusOverride.isEmpty()
         ? info["status"].toString() : statusOverride;
     const QString status = rawStatus.isEmpty() ? QStringLiteral("running") : rawStatus;
+    if (isTerminalStatus(status)) {
+        merged.remove(QStringLiteral("total_bytes"));
+        merged.remove(QStringLiteral("downloaded_bytes"));
+    }
 
     if (status == QLatin1String("failed") && merged["kind"].toString() == QLatin1String("track")
         && merged["failed_items"].toArray().isEmpty()) {
@@ -267,7 +289,7 @@ void TransfersPanel::upsertTransfer(const QJsonObject &info, const QString &stat
     item->setText(ColProgress, progressText);
 
     QString currentText = currentTrack;
-    if (status == QLatin1String("failed"))
+    if (status == QLatin1String("failed") || status == QLatin1String("cancelled"))
         currentText = info["error"].toString();
     else if (status == QLatin1String("completed"))
         currentText = merged["path"].toString();

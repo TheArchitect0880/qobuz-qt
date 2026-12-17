@@ -603,6 +603,11 @@ fn play_segmented(
                 }
             }
         }
+        if info.manual_play
+            && status.latest_play_request.load(Ordering::Acquire) != info.request_id
+        {
+            return Ok(PlaybackEnd::Stopped);
+        }
         let ao = audio_output.as_mut().unwrap();
         if !started {
             sink.emit_started(&info);
@@ -644,6 +649,10 @@ fn play_segmented(
                             break 'decode;
                         }
                         Ok(PlayerCommand::Play(new_info)) => {
+                            if status.latest_play_request.load(Ordering::Acquire)
+                                != new_info.request_id {
+                                continue;
+                            }
                             interrupted = Some(new_info);
                             cancel.store(true, Ordering::Release);
                             break 'decode;
@@ -1057,6 +1066,11 @@ fn play_plain(
     if audio_output.is_none() {
         *audio_output = Some(AudioOutput::try_open(sample_rate, channels, paused.clone())?);
     }
+    if info.manual_play
+        && status.latest_play_request.load(Ordering::Acquire) != info.request_id
+    {
+        return Ok(PlaybackEnd::Stopped);
+    }
     let ao = audio_output.as_mut().unwrap();
     sink.emit_started(&info);
 
@@ -1090,6 +1104,10 @@ fn play_plain(
                         break 'decode;
                     }
                     Ok(PlayerCommand::Play(info)) => {
+                        if status.latest_play_request.load(Ordering::Acquire)
+                            != info.request_id {
+                            continue;
+                        }
                         paused.store(false, Ordering::SeqCst);
                         interrupted = Some(info);
                         stop_flag.store(true, Ordering::SeqCst);

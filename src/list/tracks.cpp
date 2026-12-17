@@ -142,6 +142,9 @@ bool Tracks::takePlaybackFullLoad(qint64 playlistId)
 
 void Tracks::loadTracks(const QJsonArray &tracks)
 {
+    m_pendingRestoreTrackId = 0;
+    m_pendingRestoreScroll = 0;
+    m_pendingRestoreActive = false;
     setPlaylistContext(0);
     clearPendingPlay();
     setFilterText(QString());
@@ -154,10 +157,14 @@ void Tracks::appendTracks(const QJsonArray &tracks)
     if (tracks.isEmpty())
         return;
     m_model->appendTracks(tracks, false, /*useSequential=*/true);
+    applyPendingRestore();
 }
 
 void Tracks::loadAlbum(const QJsonObject &album)
 {
+    m_pendingRestoreTrackId = 0;
+    m_pendingRestoreScroll = 0;
+    m_pendingRestoreActive = false;
     setPlaylistContext(0);
     clearPendingPlay();
     setFilterText(QString());
@@ -168,6 +175,9 @@ void Tracks::loadAlbum(const QJsonObject &album)
 
 void Tracks::loadPlaylist(const QJsonObject &playlist)
 {
+    m_pendingRestoreTrackId = 0;
+    m_pendingRestoreScroll = 0;
+    m_pendingRestoreActive = false;
     clearPendingPlay();
     setFilterText(QString());
     setColumnHidden(TrackListModel::ColAlbum, false);
@@ -223,11 +233,15 @@ void Tracks::appendPlaylistPage(const QJsonObject &playlist)
     }
 
     m_playlistLoadingMore = false;
+    applyPendingRestore();
     maybeLoadMorePlaylistTracks();
 }
 
 void Tracks::loadSearchTracks(const QJsonArray &tracks)
 {
+    m_pendingRestoreTrackId = 0;
+    m_pendingRestoreScroll = 0;
+    m_pendingRestoreActive = false;
     setPlaylistContext(0);
     clearPendingPlay();
     setFilterText(QString());
@@ -347,17 +361,40 @@ int Tracks::verticalScrollPosition() const
 
 void Tracks::restoreViewState(qint64 trackId, int scrollPosition)
 {
-    if (trackId > 0) {
+    m_pendingRestoreTrackId = qMax<qint64>(0, trackId);
+    m_pendingRestoreScroll = qMax(0, scrollPosition);
+    m_pendingRestoreActive = true;
+    applyPendingRestore();
+}
+
+void Tracks::applyPendingRestore()
+{
+    if (!m_pendingRestoreActive)
+        return;
+    bool trackFound = m_pendingRestoreTrackId <= 0;
+    if (m_pendingRestoreTrackId > 0) {
         for (int row = 0; row < m_model->rowCount(); ++row) {
             const QModelIndex idx = m_model->index(row, TrackListModel::ColTitle);
-            if (m_model->data(idx, TrackListModel::TrackIdRole).toLongLong() == trackId) {
+            if (m_model->data(idx, TrackListModel::TrackIdRole).toLongLong()
+                == m_pendingRestoreTrackId) {
                 setCurrentIndex(idx);
+                trackFound = true;
                 break;
             }
         }
     }
+    if (trackFound && verticalScrollBar()) {
+        verticalScrollBar()->setValue(qMin(m_pendingRestoreScroll,
+                                           verticalScrollBar()->maximum()));
+        m_pendingRestoreTrackId = 0;
+        m_pendingRestoreScroll = 0;
+        m_pendingRestoreActive = false;
+        return;
+    }
+    // The selected item is on a later page; sit at the current bottom so
+    // playlist pagination fetches the page containing it.
     if (verticalScrollBar())
-        verticalScrollBar()->setValue(scrollPosition);
+        verticalScrollBar()->setValue(verticalScrollBar()->maximum());
 }
 
 void Tracks::setPlayingTrackId(qint64 id)

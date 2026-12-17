@@ -105,7 +105,9 @@ public:
     void downloadAlbum(const QString &albumId, int formatId = 7);
     void downloadPlaylist(qint64 playlistId, int formatId = 7);
     void retryDownload(const QString &kind, const QString &id,
-                       const QJsonArray &trackIds, int formatId = 7);
+                       const QJsonArray &trackIds,
+                       const QJsonArray &playlistTrackIds,
+                       int formatId = 7);
     void cancelDownload(quint64 transferId);
     void cancelAllDownloads();
 

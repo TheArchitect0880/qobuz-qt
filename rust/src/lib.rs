@@ -107,6 +107,7 @@ struct BackendInner {
     latest_play_request: std::sync::Arc<AtomicU64>,
     next_transfer_id: AtomicU64,
     download_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    download_plans: Arc<Mutex<HashMap<String, StoredDownloadPlan>>>,
     active_login_request: Arc<AtomicU64>,
     session_epoch: Arc<AtomicU64>,
 }
@@ -324,19 +325,82 @@ where
             eprintln!(
                 "[download] direct download failed after retry for track {track_id}: {direct_err}; trying backup flow"
             );
-            let backup = client.lock().await.get_track_url(track_id, format).await?;
+            let backup = download::cancellable(
+                async { client.lock().await.get_track_url(track_id, format).await },
+                Some(cancel),
+            )
+            .await??;
             download_qobuz_backup_to_file(&backup, output, Some(cancel), on_progress).await?;
             validate_audio_file(output, ext)
         }
     }
 }
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 struct FailedDownloadTrack {
     track_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    playlist_track_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_index: Option<usize>,
     title: String,
     error: String,
 }
+
+#[derive(Clone)]
+struct AlbumDownloadPlan {
+    album_id: String,
+    album: api::AlbumDto,
+    tracks: Vec<api::TrackDto>,
+    settings: DownloadSettings,
+    format: Format,
+    original_total_tracks: usize,
+    folder: std::path::PathBuf,
+    album_title: String,
+    disc_total: i32,
+}
+
+#[derive(Clone)]
+struct PlaylistDownloadPlan {
+    playlist_id: i64,
+    name: String,
+    folder: std::path::PathBuf,
+    settings: DownloadSettings,
+    format: Format,
+    original_total_tracks: usize,
+    tracks: Vec<api::TrackDto>,
+}
+
+#[derive(Clone)]
+enum StoredDownloadPlan {
+    Album(AlbumDownloadPlan),
+    Playlist(PlaylistDownloadPlan),
+}
+
+#[derive(Default)]
+struct PlaylistRetrySelection {
+    track_ids: Vec<i64>,
+    playlist_track_ids: Vec<i64>,
+    original_indices: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct DownloadAbort {
+    message: String,
+    cancelled: bool,
+    total_tracks: usize,
+    failed_tracks: usize,
+    failed_items: Vec<FailedDownloadTrack>,
+    path: std::path::PathBuf,
+    label: String,
+}
+
+impl std::fmt::Display for DownloadAbort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for DownloadAbort {}
 
 fn emit_download_started(
     cb: EventCallback,
@@ -421,7 +485,8 @@ fn emit_download_finished(
             "id": id,
             "transfer_id": transfer_id,
             "label": label,
-            "status": "completed",
+            "status": if total_tracks > 0 && failed_tracks >= total_tracks { "failed" } else { "completed" },
+            "error": if total_tracks > 0 && failed_tracks >= total_tracks { "All tracks failed" } else { "" },
             "path": path,
             "current": total_tracks,
             "total_tracks": total_tracks,
@@ -459,6 +524,29 @@ fn emit_download_cancelled(cb: EventCallback, ud: SendPtr, kind: &str, id: &str,
             "transfer_id": transfer_id,
             "status": "cancelled",
             "label": label,
+        })
+        .to_string(),
+    );
+}
+
+fn emit_download_aborted(cb: EventCallback, ud: SendPtr, kind: &str, id: &str, transfer_id: u64, abort: &DownloadAbort) {
+    let event = if abort.cancelled { EV_DOWNLOAD_CANCELLED } else { EV_DOWNLOAD_FAILED };
+    let status = if abort.cancelled { "cancelled" } else { "failed" };
+    call_cb(
+        cb,
+        ud,
+        event,
+        &serde_json::json!({
+            "kind": kind,
+            "id": id,
+            "transfer_id": transfer_id,
+            "status": status,
+            "label": abort.label,
+            "path": abort.path.to_string_lossy(),
+            "error": abort.message,
+            "total_tracks": abort.total_tracks,
+            "failed_tracks": abort.failed_tracks,
+            "failed_items": abort.failed_items,
         })
         .to_string(),
     );
@@ -553,6 +641,7 @@ pub unsafe extern "C" fn qobuz_backend_new(
     }));
     let client = Arc::new(Mutex::new(client));
     let player = Player::new(event_cb, SendPtr(userdata));
+    let latest_play_request = player.status.latest_play_request.clone();
 
     Box::into_raw(Box::new(Backend(BackendInner {
         client,
@@ -561,9 +650,10 @@ pub unsafe extern "C" fn qobuz_backend_new(
         cb: event_cb,
         ud: SendPtr(userdata),
         replaygain_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        latest_play_request: std::sync::Arc::new(AtomicU64::new(0)),
+        latest_play_request,
         next_transfer_id: AtomicU64::new(1),
         download_cancels: Arc::new(Mutex::new(HashMap::new())),
+        download_plans: Arc::new(Mutex::new(HashMap::new())),
         active_login_request: Arc::new(AtomicU64::new(0)),
         session_epoch: Arc::new(AtomicU64::new(1)),
     })))
@@ -1986,6 +2076,7 @@ pub unsafe extern "C" fn qobuz_backend_play_track(
 
         let _ = cmd_tx.send(player::PlayerCommand::Play(player::TrackInfo {
             request_id,
+            manual_play: true,
             prefetch_generation: 0,
             track,
             url,
@@ -2026,6 +2117,7 @@ pub unsafe extern "C" fn qobuz_backend_resume(ptr: *mut Backend) {
 #[no_mangle]
 pub unsafe extern "C" fn qobuz_backend_stop(ptr: *mut Backend) {
     let inner = &(*ptr).0;
+    inner.latest_play_request.store(0, Ordering::SeqCst);
     inner
         .player
         .status
@@ -2252,6 +2344,7 @@ pub unsafe extern "C" fn qobuz_backend_prefetch_track(
 
         let _ = cmd_tx.send(player::PlayerCommand::QueueNext(player::TrackInfo {
             request_id,
+            manual_play: false,
             prefetch_generation: generation,
             track,
             url,
@@ -2638,6 +2731,8 @@ fn start_track_download(
     let cancel = Arc::new(AtomicBool::new(false));
     inner.download_cancels.blocking_lock().insert(transfer_id, cancel.clone());
     let download_cancels = inner.download_cancels.clone();
+    let id_string = track_id.to_string();
+    emit_download_started(inner.cb, inner.ud, "track", &id_string, transfer_id, &id_string, 1, format.id());
 
     spawn(inner, async move {
         let result = async {
@@ -2801,12 +2896,298 @@ pub unsafe extern "C" fn qobuz_backend_download_track(
     start_track_download(inner, track_id, format, settings);
 }
 
+fn select_album_indices(plan: &AlbumDownloadPlan, only_track_ids: Option<&Vec<i64>>) -> Vec<usize> {
+    match only_track_ids {
+        None => (0..plan.tracks.len()).collect(),
+        Some(ids) => plan
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| ids.contains(&track.id))
+            .map(|(index, _)| index)
+            .collect(),
+    }
+}
+
+fn select_playlist_indices(
+    plan: &PlaylistDownloadPlan,
+    selection: Option<&PlaylistRetrySelection>,
+) -> Vec<usize> {
+    match selection {
+        None => (0..plan.tracks.len()).collect(),
+        Some(sel) => plan
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(index, track)| {
+                if !sel.original_indices.is_empty() {
+                    sel.original_indices.contains(index)
+                } else if !sel.playlist_track_ids.is_empty() {
+                    track
+                        .playlist_track_id
+                        .is_some_and(|id| sel.playlist_track_ids.contains(&id))
+                } else {
+                    sel.track_ids.contains(&track.id)
+                }
+            })
+            .map(|(index, _)| index)
+            .collect(),
+    }
+}
+
+async fn build_album_plan(
+    client: &Arc<Mutex<QobuzClient>>,
+    album_id: &str,
+    format: Format,
+    settings: DownloadSettings,
+) -> anyhow::Result<AlbumDownloadPlan> {
+    let album = client.lock().await.get_album(album_id).await?;
+    let tracks = album
+        .tracks
+        .as_ref()
+        .and_then(|tracks| tracks.items.clone())
+        .ok_or_else(|| anyhow::anyhow!("album has no tracks"))?;
+    if tracks.is_empty() {
+        return Err(anyhow::anyhow!("album has no tracks"));
+    }
+    let original_total_tracks = tracks.len();
+    let fallback_disc_total = max_disc_number(&tracks);
+    let preview_threshold = tracks.first().map(|track| track.id).unwrap_or_default();
+    let album_title = album.title.as_deref().unwrap_or("Unknown").to_string();
+    let album_artist = album
+        .artist
+        .as_ref()
+        .and_then(|artist| artist.name.as_deref())
+        .unwrap_or("Unknown");
+    let year = album
+        .release_date_original
+        .as_deref()
+        .map(year_from_date)
+        .unwrap_or_else(|| "Unknown".to_string());
+    let preview = client
+        .lock()
+        .await
+        .get_track_download_url(preview_threshold, format)
+        .await
+        .unwrap_or_else(|_| fallback_file_url(format));
+    let audio = build_audio_profile(&preview, Some(&album), format);
+    let folder = album_folder_path(&settings, "qobuz", album_id, &album_title, album_artist, &year, &audio);
+    let disc_total = album
+        .media_count
+        .filter(|count| *count > 0)
+        .unwrap_or(fallback_disc_total);
+    Ok(AlbumDownloadPlan {
+        album_id: album_id.to_string(),
+        album,
+        tracks,
+        settings,
+        format,
+        original_total_tracks,
+        folder,
+        album_title,
+        disc_total,
+    })
+}
+
+async fn run_album_plan(
+    client: Arc<Mutex<QobuzClient>>,
+    cb: EventCallback,
+    ud: SendPtr,
+    transfer_id: u64,
+    cancel: Arc<AtomicBool>,
+    plan: AlbumDownloadPlan,
+    selected_indices: Vec<usize>,
+) -> anyhow::Result<(std::path::PathBuf, usize, usize, String, Vec<FailedDownloadTrack>)> {
+    if selected_indices.is_empty() {
+        return Err(anyhow::anyhow!("no matching tracks to retry"));
+    }
+    let settings = &plan.settings;
+    let format = plan.format;
+    let album_id = &plan.album_id;
+    let folder = &plan.folder;
+    let total_tracks = selected_indices.len();
+    emit_download_started(
+        cb,
+        ud,
+        "album",
+        album_id,
+        transfer_id,
+        &plan.album_title,
+        total_tracks,
+        format.id(),
+    );
+
+    if settings.save_artwork {
+        let _ = prepare_cover_art(
+            cover_art_url(Some(&plan.album)),
+            folder,
+            &format!("qobuz-qt-album-cover-{}.jpg", album_id),
+            true,
+        )
+        .await;
+    }
+    let shared_cover = if settings.embed_artwork {
+        prepare_cover_art(
+            cover_art_url(Some(&plan.album)),
+            folder,
+            &format!("qobuz-qt-album-cover-{}.jpg", album_id),
+            settings.save_artwork,
+        )
+        .await
+    } else {
+        None
+    };
+    let mut failed_tracks = 0usize;
+    let mut failed_items: Vec<FailedDownloadTrack> = Vec::new();
+    let mut abort: Option<(String, bool)> = None;
+
+    for (progress_index, original_index) in selected_indices.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            abort = Some((CANCELLED_ERROR.to_string(), true));
+            break;
+        }
+        let Some(track) = plan.tracks.get(*original_index) else {
+            continue;
+        };
+        let metadata_track = track_with_album_metadata(track, &plan.album);
+        let title = track_title(&metadata_track);
+        let track_result = async {
+            let download = client
+                .lock()
+                .await
+                .get_track_download_url(metadata_track.id, format)
+                .await
+                .unwrap_or_else(|err| {
+                    eprintln!(
+                        "[download] direct URL lookup failed for track {}: {err}; trying backup flow",
+                        metadata_track.id
+                    );
+                    fallback_file_url(format)
+                });
+            let ext = file_extension(&download, format);
+            let out_path = track_output_path(
+                settings,
+                "qobuz",
+                &metadata_track,
+                &title,
+                &ext,
+                Some(folder),
+                plan.disc_total,
+                None,
+                None,
+            );
+            let mut staged = StagedDownload::new(&out_path);
+            download_audio_with_backup(
+                client.clone(),
+                metadata_track.id,
+                format,
+                &ext,
+                download.url.as_deref(),
+                staged.path(),
+                &cancel,
+                |downloaded, total| {
+                    emit_download_progress(
+                        cb,
+                        ud,
+                        "album",
+                        album_id,
+                        transfer_id,
+                        progress_index + 1,
+                        total_tracks,
+                        metadata_track.id,
+                        &title,
+                        downloaded,
+                        total,
+                        failed_tracks,
+                    );
+                },
+            )
+            .await?;
+            let lyrics = if settings.fetch_lyrics {
+                client
+                    .lock()
+                    .await
+                    .get_track_lyrics(metadata_track.id)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let tag_meta = build_tag_metadata(
+                settings,
+                &metadata_track,
+                &title,
+                plan.disc_total,
+                plan.original_total_tracks as i32,
+                None,
+                None,
+                lyrics.as_deref(),
+            );
+            finalize_download_file(
+                &mut staged,
+                &out_path,
+                &ext,
+                &tag_meta,
+                if settings.embed_artwork { shared_cover.as_deref() } else { None },
+            )?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+
+        if let Err(err) = track_result {
+            if is_cancelled_error(&err) || is_auth_failure(&err) {
+                abort = Some((err.to_string(), is_cancelled_error(&err)));
+                break;
+            }
+            failed_tracks += 1;
+            failed_items.push(FailedDownloadTrack {
+                track_id: metadata_track.id,
+                playlist_track_id: metadata_track.playlist_track_id,
+                original_index: Some(*original_index),
+                title: title.clone(),
+                error: err.to_string(),
+            });
+            emit_download_progress(
+                cb,
+                ud,
+                "album",
+                album_id,
+                transfer_id,
+                progress_index + 1,
+                total_tracks,
+                metadata_track.id,
+                &title,
+                0,
+                None,
+                failed_tracks,
+            );
+        }
+    }
+
+    cleanup_temporary_cover_art(shared_cover.clone(), settings.save_artwork).await;
+
+    if let Some((message, cancelled)) = abort {
+        return Err(anyhow::Error::new(DownloadAbort {
+            message,
+            cancelled,
+            total_tracks,
+            failed_tracks,
+            failed_items,
+            path: plan.folder.clone(),
+            label: plan.album_title.clone(),
+        }));
+    }
+    Ok((plan.folder, failed_tracks, total_tracks, plan.album_title, failed_items))
+}
+
 fn start_album_download(
     inner: &BackendInner,
     album_id: String,
     format: Format,
     settings: DownloadSettings,
     only_track_ids: Option<Vec<i64>>,
+    use_saved_plan: bool,
 ) {
     let client = inner.client.clone();
     let cb = inner.cb;
@@ -2815,214 +3196,30 @@ fn start_album_download(
     let cancel = Arc::new(AtomicBool::new(false));
     inner.download_cancels.blocking_lock().insert(transfer_id, cancel.clone());
     let download_cancels = inner.download_cancels.clone();
+    let plans = inner.download_plans.clone();
+    emit_download_started(cb, ud, "album", &album_id, transfer_id, &album_id, 0, format.id());
 
     spawn(inner, async move {
         let result = async {
-            let album = client.lock().await.get_album(&album_id).await?;
-            let mut tracks = album
-                .tracks
-                .as_ref()
-                .and_then(|tracks| tracks.items.clone())
-                .ok_or_else(|| anyhow::anyhow!("album has no tracks"))?;
-            if tracks.is_empty() {
-                return Err(anyhow::anyhow!("album has no tracks"));
-            }
-            let original_total_tracks = tracks.len();
-            let fallback_disc_total = max_disc_number(&tracks);
-            let preview_track_id = tracks.first().map(|track| track.id).unwrap_or_default();
-            if let Some(ids) = only_track_ids.as_ref() {
-                tracks.retain(|track| ids.contains(&track.id));
-            }
-            if tracks.is_empty() {
-                return Err(anyhow::anyhow!("no matching tracks to retry"));
-            }
-
-            let album_title = album.title.as_deref().unwrap_or("Unknown");
-            let album_artist = album
-                .artist
-                .as_ref()
-                .and_then(|artist| artist.name.as_deref())
-                .unwrap_or("Unknown");
-            let year = album
-                .release_date_original
-                .as_deref()
-                .map(year_from_date)
-                .unwrap_or_else(|| "Unknown".to_string());
-            let preview = client
-                .lock()
-                .await
-                .get_track_download_url(preview_track_id, format)
-                .await
-                .unwrap_or_else(|_| fallback_file_url(format));
-            let audio = build_audio_profile(&preview, Some(&album), format);
-            let folder = album_folder_path(&settings, "qobuz", &album_id, album_title, album_artist, &year, &audio);
-            emit_download_started(
-                cb,
-                ud,
-                "album",
-                &album_id,
-                transfer_id,
-                album_title,
-                tracks.len(),
-                format.id(),
-            );
-
-            if settings.save_artwork {
-                let _ = prepare_cover_art(
-                    cover_art_url(Some(&album)),
-                    &folder,
-                    &format!("qobuz-qt-album-cover-{}.jpg", album_id),
-                    true,
-                )
-                .await;
-            }
-
-            let total_tracks = tracks.len();
-            let disc_total = album
-                .media_count
-                .filter(|count| *count > 0)
-                .unwrap_or(fallback_disc_total);
-            let shared_cover = if settings.embed_artwork {
-                prepare_cover_art(
-                    cover_art_url(Some(&album)),
-                    &folder,
-                    &format!("qobuz-qt-album-cover-{}.jpg", album_id),
-                    settings.save_artwork,
-                )
-                .await
+            let key = format!("album:{album_id}");
+            let plan = if use_saved_plan {
+                match plans.lock().await.get(&key).cloned() {
+                    Some(StoredDownloadPlan::Album(plan)) => Some(plan),
+                    _ => None,
+                }
             } else {
                 None
             };
-            let mut failed_tracks = 0usize;
-            let mut failed_items: Vec<FailedDownloadTrack> = Vec::new();
-            for (index, track) in tracks.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    anyhow::bail!(CANCELLED_ERROR);
+            let plan = match plan {
+                Some(plan) => plan,
+                None => {
+                    let plan = build_album_plan(&client, &album_id, format, settings).await?;
+                    plans.lock().await.insert(key, StoredDownloadPlan::Album(plan.clone()));
+                    plan
                 }
-                let metadata_track = track_with_album_metadata(track, &album);
-                let title = track_title(&metadata_track);
-                let track_result = async {
-                    let download = client
-                        .lock()
-                        .await
-                        .get_track_download_url(metadata_track.id, format)
-                        .await
-                        .unwrap_or_else(|err| {
-                            eprintln!(
-                                "[download] direct URL lookup failed for track {}: {err}; trying backup flow",
-                                metadata_track.id
-                            );
-                            fallback_file_url(format)
-                        });
-                    let ext = file_extension(&download, format);
-                    let out_path = track_output_path(
-                        &settings,
-                        "qobuz",
-                        &metadata_track,
-                        &title,
-                        &ext,
-                        Some(&folder),
-                        disc_total,
-                        None,
-                        None,
-                    );
-                    let mut staged = StagedDownload::new(&out_path);
-
-                    download_audio_with_backup(
-                        client.clone(),
-                        metadata_track.id,
-                        format,
-                        &ext,
-                        download.url.as_deref(),
-                        staged.path(),
-                        &cancel,
-                        |downloaded, total| {
-                            emit_download_progress(
-                                cb,
-                                ud,
-                                "album",
-                                &album_id,
-                                transfer_id,
-                                index + 1,
-                                total_tracks,
-                                metadata_track.id,
-                                &title,
-                                downloaded,
-                                total,
-                                failed_tracks,
-                            );
-                        },
-                    )
-                    .await?;
-                    let lyrics = if settings.fetch_lyrics {
-                        client
-                            .lock()
-                            .await
-                            .get_track_lyrics(metadata_track.id)
-                            .await
-                            .ok()
-                            .flatten()
-                    } else {
-                        None
-                    };
-                    let tag_meta = build_tag_metadata(
-                        &settings,
-                        &metadata_track,
-                        &title,
-                        disc_total,
-                        original_total_tracks as i32,
-                        None,
-                        None,
-                        lyrics.as_deref(),
-                    );
-                    finalize_download_file(
-                        &mut staged,
-                        &out_path,
-                        &ext,
-                        &tag_meta,
-                        if settings.embed_artwork { shared_cover.as_deref() } else { None },
-                    )?;
-                    Ok::<(), anyhow::Error>(())
-                }
-                .await;
-
-                if let Err(err) = track_result {
-                    if is_cancelled_error(&err) || is_auth_failure(&err) {
-                        cleanup_temporary_cover_art(shared_cover.clone(), settings.save_artwork).await;
-                        return Err(err);
-                    }
-                    failed_tracks += 1;
-                    failed_items.push(FailedDownloadTrack {
-                        track_id: metadata_track.id,
-                        title: title.clone(),
-                        error: err.to_string(),
-                    });
-                    emit_download_progress(
-                        cb,
-                        ud,
-                        "album",
-                        &album_id,
-                        transfer_id,
-                        index + 1,
-                        total_tracks,
-                        metadata_track.id,
-                        &title,
-                        0,
-                        None,
-                        failed_tracks,
-                    );
-                }
-            }
-
-            cleanup_temporary_cover_art(shared_cover.clone(), settings.save_artwork).await;
-
-            Ok::<_, anyhow::Error>((
-                folder,
-                failed_tracks,
-                total_tracks,
-                album_title.to_string(),
-                failed_items,
-            ))
+            };
+            let selected_indices = select_album_indices(&plan, only_track_ids.as_ref());
+            run_album_plan(client.clone(), cb, ud, transfer_id, cancel.clone(), plan, selected_indices).await
         }
         .await;
 
@@ -3041,8 +3238,15 @@ fn start_album_download(
                 failed_tracks,
                 &failed_items,
             ),
-            Err(e) if is_cancelled_error(&e) => emit_download_cancelled(cb, ud, "album", &album_id, transfer_id, &album_id),
-            Err(e) => emit_download_failed(cb, ud, "album", &album_id, transfer_id, &e.to_string()),
+            Err(e) => {
+                if let Some(abort) = e.downcast_ref::<DownloadAbort>() {
+                    emit_download_aborted(cb, ud, "album", &album_id, transfer_id, abort);
+                } else if is_cancelled_error(&e) {
+                    emit_download_cancelled(cb, ud, "album", &album_id, transfer_id, &album_id);
+                } else {
+                    emit_download_failed(cb, ud, "album", &album_id, transfer_id, &e.to_string());
+                }
+            }
         }
     });
 }
@@ -3058,7 +3262,248 @@ pub unsafe extern "C" fn qobuz_backend_download_album(
     let format = Format::from_id(format_id);
     let album_id = CStr::from_ptr(album_id).to_string_lossy().into_owned();
     let settings = parse_download_settings(&CStr::from_ptr(settings_json).to_string_lossy());
-    start_album_download(inner, album_id, format, settings, None);
+    start_album_download(inner, album_id, format, settings, None, false);
+}
+
+async fn build_playlist_plan(
+    client: &Arc<Mutex<QobuzClient>>,
+    playlist_id: i64,
+    format: Format,
+    settings: DownloadSettings,
+) -> anyhow::Result<PlaylistDownloadPlan> {
+    let playlist = client.lock().await.get_playlist_all(playlist_id).await?;
+    let tracks = playlist
+        .tracks
+        .as_ref()
+        .and_then(|tracks| tracks.items.clone())
+        .ok_or_else(|| anyhow::anyhow!("playlist has no tracks"))?;
+    if tracks.is_empty() {
+        return Err(anyhow::anyhow!("playlist has no tracks"));
+    }
+    let name = playlist.name.as_deref().unwrap_or("Unknown").to_string();
+    let folder = playlist_folder_path(&settings, "qobuz", &name);
+    Ok(PlaylistDownloadPlan {
+        playlist_id,
+        name,
+        folder,
+        settings,
+        format,
+        original_total_tracks: tracks.len(),
+        tracks,
+    })
+}
+
+async fn run_playlist_plan(
+    client: Arc<Mutex<QobuzClient>>,
+    cb: EventCallback,
+    ud: SendPtr,
+    transfer_id: u64,
+    cancel: Arc<AtomicBool>,
+    plan: PlaylistDownloadPlan,
+    selected_indices: Vec<usize>,
+) -> anyhow::Result<(std::path::PathBuf, usize, usize, String, Vec<FailedDownloadTrack>)> {
+    if selected_indices.is_empty() {
+        return Err(anyhow::anyhow!("no matching tracks to retry"));
+    }
+    let settings = &plan.settings;
+    let format = plan.format;
+    let folder = &plan.folder;
+    let name = &plan.name;
+    let playlist_id = plan.playlist_id;
+    let total_tracks = selected_indices.len();
+    emit_download_started(
+        cb,
+        ud,
+        "playlist",
+        &playlist_id.to_string(),
+        transfer_id,
+        name,
+        total_tracks,
+        format.id(),
+    );
+
+    let mut failed_tracks = 0usize;
+    let mut failed_items: Vec<FailedDownloadTrack> = Vec::new();
+    let mut abort: Option<(String, bool)> = None;
+
+    for (progress_index, original_index) in selected_indices.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            abort = Some((CANCELLED_ERROR.to_string(), true));
+            break;
+        }
+        let Some(track) = plan.tracks.get(*original_index) else {
+            continue;
+        };
+        let base_track = if has_album_metadata(track)
+            && has_rich_album_metadata(track)
+            && track.isrc.as_deref().is_some_and(|v| !v.trim().is_empty())
+            && track.copyright.as_deref().is_some_and(|v| !v.trim().is_empty())
+        {
+            track.clone()
+        } else {
+            client
+                .lock()
+                .await
+                .get_track(track.id)
+                .await
+                .unwrap_or_else(|_| track.clone())
+        };
+        let metadata_track = enrich_track_album_metadata(&client, base_track).await;
+        let title = track_title(&metadata_track);
+        let playlist_position = if settings.renumber_playlist_tracks {
+            Some(*original_index + 1)
+        } else {
+            None
+        };
+        let track_result = async {
+            let download = client
+                .lock()
+                .await
+                .get_track_download_url(metadata_track.id, format)
+                .await
+                .unwrap_or_else(|err| {
+                    eprintln!(
+                        "[download] direct URL lookup failed for track {}: {err}; trying backup flow",
+                        metadata_track.id
+                    );
+                    fallback_file_url(format)
+                });
+            let ext = file_extension(&download, format);
+            let out_path = track_output_path(
+                settings,
+                "qobuz",
+                &metadata_track,
+                &title,
+                &ext,
+                Some(folder),
+                1,
+                playlist_position,
+                None,
+            );
+            let mut staged = StagedDownload::new(&out_path);
+            let cover_path = if settings.embed_artwork {
+                prepare_cover_art(
+                    cover_art_url(metadata_track.album.as_ref()),
+                    folder,
+                    &format!("qobuz-qt-playlist-cover-{}-{}.jpg", playlist_id, metadata_track.id),
+                    false,
+                )
+                .await
+            } else {
+                None
+            };
+
+            let file_result: anyhow::Result<()> = async {
+                download_audio_with_backup(
+                    client.clone(),
+                    metadata_track.id,
+                    format,
+                    &ext,
+                    download.url.as_deref(),
+                    staged.path(),
+                    &cancel,
+                    |downloaded, total| {
+                        emit_download_progress(
+                            cb,
+                            ud,
+                            "playlist",
+                            &playlist_id.to_string(),
+                            transfer_id,
+                            progress_index + 1,
+                            total_tracks,
+                            metadata_track.id,
+                            &title,
+                            downloaded,
+                            total,
+                            failed_tracks,
+                        );
+                    },
+                )
+                .await?;
+                let playlist_disc_total = metadata_track
+                    .album
+                    .as_ref()
+                    .and_then(|album| album.media_count)
+                    .filter(|count| *count > 0)
+                    .unwrap_or(1);
+                let lyrics = if settings.fetch_lyrics {
+                    client
+                        .lock()
+                        .await
+                        .get_track_lyrics(metadata_track.id)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                let tag_meta = build_tag_metadata(
+                    settings,
+                    &metadata_track,
+                    &title,
+                    playlist_disc_total,
+                    plan.original_total_tracks as i32,
+                    Some(name),
+                    playlist_position,
+                    lyrics.as_deref(),
+                );
+                finalize_download_file(
+                    &mut staged,
+                    &out_path,
+                    &ext,
+                    &tag_meta,
+                    if settings.embed_artwork { cover_path.as_deref() } else { None },
+                )?;
+                Ok(())
+            }
+            .await;
+            cleanup_temporary_cover_art(cover_path, false).await;
+            file_result
+        }
+        .await;
+
+        if let Err(err) = track_result {
+            if is_cancelled_error(&err) || is_auth_failure(&err) {
+                abort = Some((err.to_string(), is_cancelled_error(&err)));
+                break;
+            }
+            failed_tracks += 1;
+            failed_items.push(FailedDownloadTrack {
+                track_id: metadata_track.id,
+                playlist_track_id: metadata_track.playlist_track_id.or(track.playlist_track_id),
+                original_index: Some(*original_index),
+                title: title.clone(),
+                error: err.to_string(),
+            });
+            emit_download_progress(
+                cb,
+                ud,
+                "playlist",
+                &playlist_id.to_string(),
+                transfer_id,
+                progress_index + 1,
+                total_tracks,
+                metadata_track.id,
+                &title,
+                0,
+                None,
+                failed_tracks,
+            );
+        }
+    }
+
+    if let Some((message, cancelled)) = abort {
+        return Err(anyhow::Error::new(DownloadAbort {
+            message,
+            cancelled,
+            total_tracks,
+            failed_tracks,
+            failed_items,
+            path: plan.folder.clone(),
+            label: plan.name.clone(),
+        }));
+    }
+    Ok((plan.folder, failed_tracks, total_tracks, plan.name, failed_items))
 }
 
 fn start_playlist_download(
@@ -3066,7 +3511,8 @@ fn start_playlist_download(
     playlist_id: i64,
     format: Format,
     settings: DownloadSettings,
-    only_track_ids: Option<Vec<i64>>,
+    selection: Option<PlaylistRetrySelection>,
+    use_saved_plan: bool,
 ) {
     let client = inner.client.clone();
     let cb = inner.cb;
@@ -3075,214 +3521,31 @@ fn start_playlist_download(
     let cancel = Arc::new(AtomicBool::new(false));
     inner.download_cancels.blocking_lock().insert(transfer_id, cancel.clone());
     let download_cancels = inner.download_cancels.clone();
+    let plans = inner.download_plans.clone();
+    let id_string = playlist_id.to_string();
+    emit_download_started(cb, ud, "playlist", &id_string, transfer_id, &id_string, 0, format.id());
 
     spawn(inner, async move {
         let result = async {
-            let playlist = client.lock().await.get_playlist_all(playlist_id).await?;
-            let tracks = playlist
-                .tracks
-                .as_ref()
-                .and_then(|tracks| tracks.items.clone())
-                .ok_or_else(|| anyhow::anyhow!("playlist has no tracks"))?;
-            if tracks.is_empty() {
-                return Err(anyhow::anyhow!("playlist has no tracks"));
-            }
-            let original_total_tracks = tracks.len();
-            let indexed_tracks: Vec<(usize, _)> = tracks
-                .into_iter()
-                .enumerate()
-                .filter(|(_, track)| {
-                    only_track_ids
-                        .as_ref()
-                        .map_or(true, |ids| ids.contains(&track.id))
-                })
-                .collect();
-            if indexed_tracks.is_empty() {
-                return Err(anyhow::anyhow!("no matching tracks to retry"));
-            }
-            let name = playlist.name.as_deref().unwrap_or("Unknown");
-            let folder = playlist_folder_path(&settings, "qobuz", name);
-            let total_tracks = indexed_tracks.len();
-            emit_download_started(
-                cb,
-                ud,
-                "playlist",
-                &playlist_id.to_string(),
-                transfer_id,
-                name,
-                total_tracks,
-                format.id(),
-            );
-
-            let mut failed_tracks = 0usize;
-            let mut failed_items: Vec<FailedDownloadTrack> = Vec::new();
-            for (index, (original_index, track)) in indexed_tracks.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    anyhow::bail!(CANCELLED_ERROR);
+            let key = format!("playlist:{playlist_id}");
+            let plan = if use_saved_plan {
+                match plans.lock().await.get(&key).cloned() {
+                    Some(StoredDownloadPlan::Playlist(plan)) => Some(plan),
+                    _ => None,
                 }
-                let base_track = if has_album_metadata(track)
-                    && has_rich_album_metadata(track)
-                    && track.isrc.as_deref().is_some_and(|v| !v.trim().is_empty())
-                    && track.copyright.as_deref().is_some_and(|v| !v.trim().is_empty())
-                {
-                    track.clone()
-                } else {
-                    client
-                        .lock()
-                        .await
-                        .get_track(track.id)
-                        .await
-                        .unwrap_or_else(|_| track.clone())
-                };
-                let metadata_track = enrich_track_album_metadata(&client, base_track).await;
-                let title = track_title(&metadata_track);
-                let playlist_position = if settings.renumber_playlist_tracks {
-                    Some(*original_index + 1)
-                } else {
-                    None
-                };
-                let track_result = async {
-                    let download = client
-                        .lock()
-                        .await
-                        .get_track_download_url(metadata_track.id, format)
-                        .await
-                        .unwrap_or_else(|err| {
-                            eprintln!(
-                                "[download] direct URL lookup failed for track {}: {err}; trying backup flow",
-                                metadata_track.id
-                            );
-                            fallback_file_url(format)
-                        });
-                    let ext = file_extension(&download, format);
-                    let out_path = track_output_path(
-                        &settings,
-                        "qobuz",
-                        &metadata_track,
-                        &title,
-                        &ext,
-                        Some(&folder),
-                        1,
-                        playlist_position,
-                        None,
-                    );
-                    let mut staged = StagedDownload::new(&out_path);
-                    let cover_path = if settings.embed_artwork {
-                        prepare_cover_art(
-                            cover_art_url(metadata_track.album.as_ref()),
-                            &folder,
-                            &format!("qobuz-qt-playlist-cover-{}-{}.jpg", playlist_id, metadata_track.id),
-                            false,
-                        )
-                        .await
-                    } else {
-                        None
-                    };
-
-                    let file_result: anyhow::Result<()> = async {
-                    download_audio_with_backup(
-                        client.clone(),
-                        metadata_track.id,
-                        format,
-                        &ext,
-                        download.url.as_deref(),
-                        staged.path(),
-                        &cancel,
-                        |downloaded, total| {
-                            emit_download_progress(
-                                cb,
-                                ud,
-                                "playlist",
-                                &playlist_id.to_string(),
-                                transfer_id,
-                                index + 1,
-                                total_tracks,
-                                metadata_track.id,
-                                &title,
-                                downloaded,
-                                total,
-                                failed_tracks,
-                            );
-                        },
-                    )
-                    .await?;
-                    let playlist_disc_total = metadata_track
-                        .album
-                        .as_ref()
-                        .and_then(|album| album.media_count)
-                        .filter(|count| *count > 0)
-                        .unwrap_or(1);
-                    let lyrics = if settings.fetch_lyrics {
-                        client
-                            .lock()
-                            .await
-                            .get_track_lyrics(metadata_track.id)
-                            .await
-                            .ok()
-                            .flatten()
-                    } else {
-                        None
-                    };
-                    let tag_meta = build_tag_metadata(
-                        &settings,
-                        &metadata_track,
-                        &title,
-                        playlist_disc_total,
-                        original_total_tracks as i32,
-                        Some(name),
-                        playlist_position,
-                        lyrics.as_deref(),
-                    );
-                    finalize_download_file(
-                        &mut staged,
-                        &out_path,
-                        &ext,
-                        &tag_meta,
-                        if settings.embed_artwork { cover_path.as_deref() } else { None },
-                    )?;
-                    Ok(())
-                    }
-                    .await;
-                    cleanup_temporary_cover_art(cover_path, false).await;
-                    file_result?;
-                    Ok::<(), anyhow::Error>(())
+            } else {
+                None
+            };
+            let plan = match plan {
+                Some(plan) => plan,
+                None => {
+                    let plan = build_playlist_plan(&client, playlist_id, format, settings).await?;
+                    plans.lock().await.insert(key, StoredDownloadPlan::Playlist(plan.clone()));
+                    plan
                 }
-                .await;
-
-                if let Err(err) = track_result {
-                    if is_cancelled_error(&err) || is_auth_failure(&err) {
-                        return Err(err);
-                    }
-                    failed_tracks += 1;
-                    failed_items.push(FailedDownloadTrack {
-                        track_id: metadata_track.id,
-                        title: title.clone(),
-                        error: err.to_string(),
-                    });
-                    emit_download_progress(
-                        cb,
-                        ud,
-                        "playlist",
-                        &playlist_id.to_string(),
-                        transfer_id,
-                        index + 1,
-                        total_tracks,
-                        metadata_track.id,
-                        &title,
-                        0,
-                        None,
-                        failed_tracks,
-                    );
-                }
-            }
-
-            Ok::<_, anyhow::Error>((
-                folder,
-                failed_tracks,
-                total_tracks,
-                name.to_string(),
-                failed_items,
-            ))
+            };
+            let selected_indices = select_playlist_indices(&plan, selection.as_ref());
+            run_playlist_plan(client.clone(), cb, ud, transfer_id, cancel.clone(), plan, selected_indices).await
         }
         .await;
 
@@ -3293,7 +3556,7 @@ fn start_playlist_download(
                 cb,
                 ud,
                 "playlist",
-                &playlist_id.to_string(),
+                &id_string,
                 transfer_id,
                 &label,
                 &path.to_string_lossy(),
@@ -3301,8 +3564,15 @@ fn start_playlist_download(
                 failed_tracks,
                 &failed_items,
             ),
-            Err(e) if is_cancelled_error(&e) => emit_download_cancelled(cb, ud, "playlist", &playlist_id.to_string(), transfer_id, &playlist_id.to_string()),
-            Err(e) => emit_download_failed(cb, ud, "playlist", &playlist_id.to_string(), transfer_id, &e.to_string()),
+            Err(e) => {
+                if let Some(abort) = e.downcast_ref::<DownloadAbort>() {
+                    emit_download_aborted(cb, ud, "playlist", &id_string, transfer_id, abort);
+                } else if is_cancelled_error(&e) {
+                    emit_download_cancelled(cb, ud, "playlist", &id_string, transfer_id, &id_string);
+                } else {
+                    emit_download_failed(cb, ud, "playlist", &id_string, transfer_id, &e.to_string());
+                }
+            }
         }
     });
 }
@@ -3317,7 +3587,7 @@ pub unsafe extern "C" fn qobuz_backend_download_playlist(
     let inner = &(*ptr).0;
     let format = Format::from_id(format_id);
     let settings = parse_download_settings(&CStr::from_ptr(settings_json).to_string_lossy());
-    start_playlist_download(inner, playlist_id, format, settings, None);
+    start_playlist_download(inner, playlist_id, format, settings, None, false);
 }
 
 #[no_mangle]
@@ -3327,6 +3597,7 @@ pub unsafe extern "C" fn qobuz_backend_retry_download(
     id: *const c_char,
     format_id: i32,
     track_ids_json: *const c_char,
+    playlist_track_ids_json: *const c_char,
     settings_json: *const c_char,
 ) {
     let inner = &(*ptr).0;
@@ -3341,6 +3612,25 @@ pub unsafe extern "C" fn qobuz_backend_retry_download(
         }
     };
     let track_ids: Vec<i64> = track_ids.into_iter().filter(|id| *id > 0).collect();
+    let playlist_ids_json = if playlist_track_ids_json.is_null() {
+        ""
+    } else {
+        &*CStr::from_ptr(playlist_track_ids_json).to_string_lossy()
+    };
+    let playlist_track_ids: Vec<i64> = if playlist_ids_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        match serde_json::from_str(playlist_ids_json) {
+            Ok(ids) => ids,
+            Err(e) => {
+                call_cb(inner.cb, inner.ud, EV_GENERIC_ERR, &err_json(&e.to_string()));
+                return;
+            }
+        }
+    }
+    .into_iter()
+    .filter(|id| *id > 0)
+    .collect();
     if track_ids.is_empty() {
         call_cb(
             inner.cb,
@@ -3353,11 +3643,20 @@ pub unsafe extern "C" fn qobuz_backend_retry_download(
     let format = Format::from_id(format_id);
     let settings = parse_download_settings(&CStr::from_ptr(settings_json).to_string_lossy());
     match kind.as_str() {
-        "album" => start_album_download(inner, id, format, settings, Some(track_ids)),
+        "album" => start_album_download(inner, id, format, settings, Some(track_ids), true),
         "playlist" => match id.parse::<i64>() {
-            Ok(playlist_id) => {
-                start_playlist_download(inner, playlist_id, format, settings, Some(track_ids))
-            }
+            Ok(playlist_id) => start_playlist_download(
+                inner,
+                playlist_id,
+                format,
+                settings,
+                Some(PlaylistRetrySelection {
+                    track_ids,
+                    playlist_track_ids,
+                    original_indices: Vec::new(),
+                }),
+                true,
+            ),
             Err(e) => call_cb(inner.cb, inner.ud, EV_GENERIC_ERR, &err_json(&e.to_string())),
         },
         "track" => {
@@ -3396,6 +3695,77 @@ pub unsafe extern "C" fn qobuz_backend_cancel_all_downloads(ptr: *mut Backend) {
     let inner = &(*ptr).0;
     for cancel in inner.download_cancels.blocking_lock().values() {
         cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod download_plan_tests {
+    use super::*;
+
+    fn test_tracks() -> Vec<api::TrackDto> {
+        serde_json::from_value(serde_json::json!([
+            {"id": 1, "playlist_track_id": 10},
+            {"id": 2, "playlist_track_id": 20},
+            {"id": 2, "playlist_track_id": 21}
+        ]))
+        .unwrap()
+    }
+
+    fn playlist_plan() -> PlaylistDownloadPlan {
+        PlaylistDownloadPlan {
+            playlist_id: 7,
+            name: "Road Trip".to_string(),
+            folder: std::path::PathBuf::from("/tmp/Road Trip"),
+            settings: DownloadSettings::default(),
+            format: Format::Cd,
+            original_total_tracks: 3,
+            tracks: test_tracks(),
+        }
+    }
+
+    #[test]
+    fn retry_selects_only_failed_playlist_occurrence() {
+        let plan = playlist_plan();
+        let selected = select_playlist_indices(
+            &plan,
+            Some(&PlaylistRetrySelection {
+                track_ids: vec![2],
+                playlist_track_ids: vec![21],
+                original_indices: vec![],
+            }),
+        );
+        assert_eq!(selected, vec![2]);
+    }
+
+    #[test]
+    fn retry_falls_back_to_track_ids_when_occurrence_ids_missing() {
+        let plan = playlist_plan();
+        let selected = select_playlist_indices(
+            &plan,
+            Some(&PlaylistRetrySelection {
+                track_ids: vec![2],
+                playlist_track_ids: vec![],
+                original_indices: vec![],
+            }),
+        );
+        assert_eq!(selected, vec![1, 2]);
+    }
+
+    #[test]
+    fn album_retry_selects_requested_tracks_in_original_order() {
+        let plan = AlbumDownloadPlan {
+            album_id: "a".to_string(),
+            album: serde_json::from_value(serde_json::json!({"id": "a", "title": "Album"})).unwrap(),
+            tracks: test_tracks(),
+            settings: DownloadSettings::default(),
+            format: Format::Cd,
+            original_total_tracks: 3,
+            folder: std::path::PathBuf::from("/tmp/Album"),
+            album_title: "Album".to_string(),
+            disc_total: 1,
+        };
+        assert_eq!(select_album_indices(&plan, Some(&vec![2])), vec![1, 2]);
+        assert_eq!(select_album_indices(&plan, None), vec![0, 1, 2]);
     }
 }
 

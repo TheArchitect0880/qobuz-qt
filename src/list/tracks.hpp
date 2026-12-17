@@ -92,10 +92,14 @@ namespace List
         int             m_visibleTrackCount = 0;
         int             m_totalTrackCount = 0;
         bool            m_playlistLoadFailed = false;
+        qint64          m_pendingRestoreTrackId = 0;
+        int             m_pendingRestoreScroll = 0;
+        bool            m_pendingRestoreActive = false;
 
         void maybeLoadMorePlaylistTracks();
         void clearPendingPlay();
         void applyFilter();
+        void applyPendingRestore();
 
         void onDoubleClicked(const QModelIndex &index);
         void onContextMenu(const QPoint &pos);

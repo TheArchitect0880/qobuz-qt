@@ -78,6 +78,7 @@ namespace SidePanel
         quint32           m_nextSearchOffset = 0;
         bool              m_loadingMore = false;
         bool              m_loadMoreFailed = false;
+        bool              m_lastPageEmpty = false;
         QString           m_loadMoreError;
         int               m_trackTotal = -1;
         int               m_albumTotal = -1;

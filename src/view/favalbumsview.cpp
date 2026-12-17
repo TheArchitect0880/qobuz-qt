@@ -363,6 +363,11 @@ void FavoriteAlbumsView::removeAlbum(const QString &albumId)
         --m_total;
     if (m_nextOffset > 0)
         --m_nextOffset;
+    if (m_albums.isEmpty()) {
+        m_statusLabel->setText(
+            tr("No favorite albums yet.\nAlbums you favorite will appear here."));
+        m_retryBtn->hide();
+    }
     updateCountLabel();
     updateLoadMore();
     rebuildViews(true);
@@ -473,7 +478,7 @@ void FavoriteAlbumsView::requestLoadMore()
 void FavoriteAlbumsView::maybeLoadMoreAtEnd()
 {
     if (!isVisible() || m_loadingMore || !m_hasMore || m_loadMoreFailed
-        || !m_stack)
+        || m_rebuilding || !m_stack)
         return;
     QAbstractScrollArea *view = nullptr;
     if (m_stack->currentWidget() == m_list)
@@ -500,6 +505,7 @@ void FavoriteAlbumsView::rebuildViews(bool preserveScroll)
 {
     if (!m_stack)
         return;
+    m_rebuilding = true;
     const quint64 generation = ++m_rebuildGeneration;
 
     int savedScroll = 0;
@@ -513,6 +519,7 @@ void FavoriteAlbumsView::rebuildViews(bool preserveScroll)
             m_statusLabel->setText(
                 tr("No favorite albums yet.\nAlbums you favorite will appear here."));
         m_stack->setCurrentWidget(m_statusPage);
+        m_rebuilding = false;
         return;
     }
 
@@ -535,6 +542,7 @@ void FavoriteAlbumsView::rebuildViews(bool preserveScroll)
             bar->setValue(qMin(savedScroll, bar->maximum()));
         });
     }
+    m_rebuilding = false;
     scheduleAutoLoadCheck();
 }
 

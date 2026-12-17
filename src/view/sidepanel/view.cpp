@@ -158,6 +158,7 @@ void SearchTab::clearResults()
     m_pendingPopular = false;
     m_loadingMore = false;
     m_loadMoreFailed = false;
+    m_lastPageEmpty = false;
     m_loadMoreError.clear();
     m_searchError.clear();
     m_searchQuery.clear();
@@ -192,6 +193,7 @@ void SearchTab::onSearchSubmit()
     m_nextSearchOffset = 0;
     m_loadingMore = false;
     m_loadMoreFailed = false;
+    m_lastPageEmpty = false;
     m_loadMoreError.clear();
     m_trackTotal = -1;
     m_albumTotal = -1;
@@ -398,6 +400,9 @@ void SearchTab::onSearchResult(const QJsonObject &result)
     if (requestId == 0 || requestId != m_searchRequestId)
         return;
     const bool appending = m_loadingMore;
+    const int beforeTrackIds = m_trackResultIds.size();
+    const int beforeAlbumIds = m_albumResultIds.size();
+    const int beforeArtistIds = m_artistResultIds.size();
 
     if (appending) {
         m_nextSearchOffset += SearchPageSize;
@@ -439,6 +444,9 @@ void SearchTab::onSearchResult(const QJsonObject &result)
     m_pendingSearch = false;
     m_loadingMore = false;
     m_loadMoreFailed = false;
+    m_lastPageEmpty = m_trackResultIds.size() == beforeTrackIds
+        && m_albumResultIds.size() == beforeAlbumIds
+        && m_artistResultIds.size() == beforeArtistIds;
     m_loadMoreError.clear();
     updateSearchStatus();
     updateSearchLoadMore();
@@ -493,7 +501,7 @@ void SearchTab::updateSearchLoadMore()
 void SearchTab::maybeLoadMoreAtEnd()
 {
     if (!isVisible() || m_loadingMore || m_loadMoreFailed || m_pendingSearch
-        || m_searchQuery.isEmpty())
+        || m_lastPageEmpty || m_searchQuery.isEmpty())
         return;
     QTreeWidget *tree = currentPagedTree();
     if (!tree || !activeCategoryHasMore())
@@ -510,6 +518,7 @@ void SearchTab::requestNextSearchPage()
         return;
     m_loadingMore = true;
     m_loadMoreFailed = false;
+    m_lastPageEmpty = false;
     m_loadMoreError.clear();
     updateSearchStatus();
     updateSearchLoadMore();

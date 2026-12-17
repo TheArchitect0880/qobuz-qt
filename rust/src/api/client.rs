@@ -342,12 +342,23 @@ impl QobuzClient {
 
     async fn check_response(resp: Response) -> Result<Value> {
         let status = resp.status();
-        let body: Value = resp.json().await.map_err(sanitize_reqwest_error)?;
+        let bytes = resp.bytes().await.map_err(sanitize_reqwest_error)?;
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if !status.is_success() {
             let msg = body
                 .get("message")
                 .and_then(|m| m.as_str())
-                .unwrap_or("unknown API error");
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    std::str::from_utf8(&bytes)
+                        .ok()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(|m| m.chars().take(200).collect())
+                })
+                .unwrap_or_else(|| "unknown API error".to_string());
             bail!("HTTP {}: {}", status, msg);
         }
         Ok(body)
@@ -994,7 +1005,11 @@ impl QobuzClient {
                 .and_then(|tracks| tracks.items)
                 .unwrap_or_default();
             if page_items.is_empty() {
-                break;
+                bail!(
+                    "album catalog incomplete: loaded {} of {} tracks",
+                    all_items.len(),
+                    total
+                );
             }
             all_items.append(&mut page_items);
             offset = all_items.len() as u32;
@@ -1324,6 +1339,7 @@ impl QobuzClient {
             .tracks
             .as_ref()
             .and_then(|t| t.total)
+            .or(playlist.tracks_count)
             .unwrap_or(all_items.len() as i32);
         if total < all_items.len() as i32 {
             total = all_items.len() as i32;
@@ -1338,7 +1354,11 @@ impl QobuzClient {
                 .and_then(|t| t.items.clone())
                 .unwrap_or_default();
             if page_items.is_empty() {
-                break;
+                bail!(
+                    "playlist catalog incomplete: loaded {} of {} tracks",
+                    all_items.len(),
+                    total
+                );
             }
             all_items.append(&mut page_items);
             offset = all_items.len() as u32;

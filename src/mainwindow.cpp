@@ -872,16 +872,20 @@ void MainWindow::connectToolbarSignals()
         const QString kind = info["kind"].toString();
         const QString id = info["id"].toString();
         const QJsonArray trackIds = info["track_ids"].toArray();
+        const QJsonArray playlistTrackIds = info["playlist_track_ids"].toArray();
         if (kind.isEmpty() || id.isEmpty() || trackIds.isEmpty())
             return;
         const int formatId = info["format_id"].toInt() > 0
             ? info["format_id"].toInt()
             : AppSettings::instance().downloadFormat();
-        m_backend->retryDownload(kind, id, trackIds, formatId);
+        m_backend->retryDownload(kind, id, trackIds, playlistTrackIds, formatId);
+        const int retryCount = kind == QLatin1String("playlist")
+                && !playlistTrackIds.isEmpty()
+            ? playlistTrackIds.size() : trackIds.size();
         statusBar()->showMessage(
-            trackIds.size() == 1
+            retryCount == 1
                 ? tr("Retrying failed track…")
-                : tr("Retrying %1 failed tracks…").arg(trackIds.size()),
+                : tr("Retrying %1 failed tracks…").arg(retryCount),
             4000);
     });
     m_toolBar->setQueueToggleChecked(m_queuePanel->isVisible());

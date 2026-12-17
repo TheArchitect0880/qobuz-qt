@@ -149,6 +149,8 @@ int main(int argc, char **argv)
     const QJsonArray retryIds = retryRequest["track_ids"].toArray();
     check(retryIds.size() == 1 && retryIds.at(0).toInt() == 222,
           "retry request contains only the failed track id");
+    check(retryRequest.contains(QStringLiteral("playlist_track_ids")),
+          "retry request carries playlist occurrence ids");
 
     // A failed single-track transfer also exposes one failed item and retry.
     panel.onTransferStarted(QJsonObject{
@@ -186,6 +188,53 @@ int main(int argc, char **argv)
               && trackRetry["track_ids"].toArray().size() == 1
               && trackRetry["track_ids"].toArray().at(0).toInt() == 333,
           "single-track retry targets only that track");
+
+    // Cancelled/failed playlist attempts keep accumulated failed occurrences,
+    // including duplicates of the same recording.
+    panel.onTransferStarted(QJsonObject{
+        {"kind", QStringLiteral("playlist")},
+        {"id", QStringLiteral("55")},
+        {"transfer_id", 44},
+        {"label", QStringLiteral("Commute")},
+        {"status", QStringLiteral("running")},
+        {"total_tracks", 4},
+        {"format_id", 6},
+    });
+    panel.onTransferCancelled(QJsonObject{
+        {"kind", QStringLiteral("playlist")},
+        {"id", QStringLiteral("55")},
+        {"transfer_id", 44},
+        {"status", QStringLiteral("cancelled")},
+        {"label", QStringLiteral("Commute")},
+        {"error", QStringLiteral("download cancelled")},
+        {"total_tracks", 4},
+        {"failed_tracks", 2},
+        {"failed_items", QJsonArray{
+            QJsonObject{{"track_id", 777}, {"playlist_track_id", 9001},
+                        {"title", QStringLiteral("One Song")},
+                        {"error", QStringLiteral("HTTP 503")}},
+            QJsonObject{{"track_id", 777}, {"playlist_track_id", 9002},
+                        {"title", QStringLiteral("One Song")},
+                        {"error", QStringLiteral("HTTP 503")}},
+        }},
+    });
+    settle();
+    QTreeWidgetItem *cancelRow = transferRow(tree, 44);
+    check(cancelRow && cancelRow->childCount() == 2,
+          "cancelled playlist lists all failed occurrences");
+    QJsonObject playlistRetry;
+    check(triggerRetryMenu(panel, tree, cancelRow, &playlistRetry),
+          "cancelled playlist with failures offers retry");
+    const QJsonArray playlistOccurrences =
+        playlistRetry["playlist_track_ids"].toArray();
+    check(playlistRetry["kind"].toString() == QStringLiteral("playlist")
+              && playlistRetry["track_ids"].toArray().size() == 1
+              && playlistOccurrences.size() == 2
+              && playlistOccurrences.at(0).toInt() == 9001
+              && playlistOccurrences.at(1).toInt() == 9002,
+          "playlist retry targets each failed occurrence");
+    check(playlistRetry["format_id"].toInt() == 6,
+          "playlist retry retains the original format");
 
     if (failures > 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

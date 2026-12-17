@@ -13,6 +13,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
+#include <QTimer>
 #include <functional>
 
 /// Handles Last.fm now-playing updates and scrobbling.
@@ -144,7 +145,36 @@ private:
         params["format"]   = QStringLiteral("json");
 
         auto *reply = m_nam->post(apiRequest(), encodeBody(params));
-        connect(reply, &QNetworkReply::finished, reply, &QNetworkReply::deleteLater);
+        connect(reply, &QNetworkReply::finished, this, [reply] {
+            reply->deleteLater();
+            if (reply->error() != QNetworkReply::NoError)
+                qWarning("Last.fm now-playing update failed: %s",
+                         qPrintable(reply->errorString()));
+        });
+    }
+
+    void sendScrobble(const QMap<QString, QString> &params, int attempt)
+    {
+        auto *reply = m_nam->post(apiRequest(), encodeBody(params));
+        connect(reply, &QNetworkReply::finished, this,
+                [this, reply, params, attempt] {
+            reply->deleteLater();
+            const int status = reply->attribute(
+                QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const bool transient = reply->error() != QNetworkReply::NoError
+                || status == 429 || status >= 500;
+            if (transient && attempt < 4) {
+                QTimer::singleShot(2000 * (attempt + 1), this,
+                                   [this, params, attempt] {
+                    sendScrobble(params, attempt + 1);
+                });
+                return;
+            }
+            if (transient || status < 200 || status >= 300) {
+                qWarning("Last.fm scrobble failed: %s (HTTP %d)",
+                         qPrintable(reply->errorString()), status);
+            }
+        });
     }
 
     void scrobble()
@@ -164,8 +194,7 @@ private:
         params["api_sig"]      = buildSig(params, AppSettings::instance().lastFmApiSecret());
         params["format"]       = QStringLiteral("json");
 
-        auto *reply = m_nam->post(apiRequest(), encodeBody(params));
-        connect(reply, &QNetworkReply::finished, reply, &QNetworkReply::deleteLater);
+        sendScrobble(params, 0);
     }
 
     /// Build the Last.fm API signature: sort params, concatenate key+value, append secret, md5.

@@ -39,6 +39,28 @@ fn http_client() -> &'static reqwest::Client {
     })
 }
 
+
+async fn wait_cancelled(cancel: &Arc<AtomicBool>) {
+    while !cancel.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+pub(crate) async fn cancellable<T, F>(future: F, cancel: Option<&Arc<AtomicBool>>) -> Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    match cancel {
+        None => Ok(future.await),
+        Some(flag) => {
+            tokio::select! {
+                result = future => Ok(result),
+                _ = wait_cancelled(flag) => Err(anyhow::anyhow!(CANCELLED_ERROR)),
+            }
+        }
+    }
+}
+
 fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
@@ -689,10 +711,8 @@ where
     if is_cancelled(cancel) {
         anyhow::bail!(CANCELLED_ERROR);
     }
-    let mut response = http_client()
-        .get(url)
-        .send()
-        .await
+    let mut response = cancellable(http_client().get(url).send(), cancel)
+        .await?
         .map_err(|err| anyhow::Error::new(err.without_url()))
         .context("request failed")?
         .error_for_status()
@@ -708,7 +728,13 @@ where
     let transfer = async {
         let mut file = fs::File::create(&tmp_path).await?;
         let mut downloaded = 0u64;
-        while let Some(chunk) = response.chunk().await? {
+        loop {
+            let chunk = cancellable(response.chunk(), cancel)
+                .await?
+                .map_err(|err| anyhow::Error::new(err.without_url()))?;
+            let Some(chunk) = chunk else {
+                break;
+            };
             if is_cancelled(cancel) {
                 anyhow::bail!(CANCELLED_ERROR);
             }
@@ -840,7 +866,7 @@ async fn download_segment(url: &str, cancel: Option<&Arc<AtomicBool>>) -> Result
             tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
         }
 
-        match client.get(url).send().await {
+        match cancellable(client.get(url).send(), cancel).await? {
             Ok(resp) => {
                 let status = resp.status();
                 if !status.is_success() {
@@ -848,7 +874,7 @@ async fn download_segment(url: &str, cancel: Option<&Arc<AtomicBool>>) -> Result
                     continue;
                 }
                 let expected = resp.content_length();
-                match resp.bytes().await {
+                match cancellable(resp.bytes(), cancel).await? {
                     Ok(bytes) => {
                         if is_cancelled(cancel) {
                             anyhow::bail!(CANCELLED_ERROR);
@@ -1292,6 +1318,12 @@ fn clean_name(input: &str, restrict_characters: bool, truncate_to: usize) -> Str
         cleaned = cleaned.trim().to_string();
     }
     // Never allow a sanitized component to resolve to the parent directory.
+    // Keep UTF-8 filenames within common 255-byte filesystem component limits
+    // while leaving room for an extension and numbered prefix.
+    while cleaned.len() > 236 {
+        cleaned.pop();
+    }
+    cleaned = cleaned.trim_end_matches([' ', '.']).to_string();
     if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
         "Unknown".to_string()
     } else {

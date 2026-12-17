@@ -344,6 +344,15 @@ void PlaybackController::onPlaybackFinished(quint64 requestId, qint64 /*trackId*
     if (requestId != m_playingRequestId)
         return;
 
+    if (m_pending.active) {
+        // A newer explicit Play (for example "Play now" on a later queue
+        // entry) supersedes this track's outgoing EOF; do not auto-advance.
+        m_playingRequestId = 0;
+        m_playingEntryUid = 0;
+        invalidatePrefetch(true);
+        return;
+    }
+
     m_playingRequestId = 0;
     m_playingEntryUid = 0;
 
